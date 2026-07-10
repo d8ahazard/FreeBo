@@ -15,6 +15,11 @@ import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+# Point the process-wide SETTINGS persistence at a throwaway file BEFORE autobot.config is imported, so
+# tests neither read a developer's real data/settings.json nor write into it via API-endpoint tests.
+os.environ.setdefault("AUTOBOT_SETTINGS_FILE", os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), ".pytest-settings.json"))
+
 
 # agent_next_2 §6/§12 — root-cause fix for the intermittent full-suite hang on Windows. pytest-asyncio creates a
 # FRESH proactor event loop per async test; each loop builds a self-pipe via socket.socketpair(), whose stdlib

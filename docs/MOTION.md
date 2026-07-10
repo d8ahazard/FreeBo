@@ -108,12 +108,34 @@ immediate frame-diff + the next-cycle `MotionConfirmer` — was retired; `Motion
 - **One pulse per intent:** coarse AI intents (forward/left/right/back) are a SINGLE confirmed pulse sized by
   the calibration profile or motion-model seeds (the brain re-decides each tick). The old multi-pulse
   closed-loop `turn(degrees)` and the hard-coded `_OMNI_DRIVE` tuples were retired.
-- **Circuit breaker:** after 2 consecutive non-progress attempts (failed/unknown/stuck/blocked, incl.
-  oscillating recoveries) the executor enters **HOLD** and refuses further AI/recovery motion until a manual
-  takeover / explicit `reset_breaker()`. UNKNOWN never escalates into a more aggressive move. Recovery is a
+- **Circuit breaker:** after 2 consecutive non-progress attempts the executor enters **HOLD** and refuses
+  further AI/recovery motion. Only REAL attempts count: evidence stuck/blocked, link rejection, execution
+  timeout, and evidence-UNKNOWN after a dispatched move. PRE-EXECUTION refusals never count — a
+  "blocked: ..." policy/admission denial (behavior scope hold, safety clamp, superseded ticket) and the
+  stale-video guard mean no motion was attempted, and counting them wedged HOLD permanently during
+  behavior-hold windows (July 9 regression). HOLD clears on a manual takeover / explicit `reset_breaker()`,
+  a confirmed 'moved', a fresh user movement order (voice/typed `set_mode`/`come_here`/EXPLORE/COME), or a
+  **bounded auto-release**: after `AUTOBOT_HOLD_RELEASE_S` (default 60s; 20s in this deployment's `.env`)
+  it re-admits attempts, at most `AUTOBOT_HOLD_RELEASE_MAX` (default 3; 6 here) times per rolling 10 minutes
+  — a genuinely stuck robot exhausts the budget and stays held until an operator intervenes (0 disables
+  auto-release). The release only re-admits attempts: every retried move still passes the stale-video guard,
+  safety clamp, and ticket admission. UNKNOWN never escalates into a more aggressive move. Recovery is a
   newly-authorized CHILD action (`parent_id`), not a continuation after a terminal state.
 - **Freshness gating:** AI motion is refused on a video frame older than `settings.video_max_age_s`; the brain
   also HOLDs motion when telemetry hasn't updated within `settings.telemetry_max_age_s` (separate budgets).
+- **Look before leaping (hybrid roam, July 9):** the deterministic navigator only drives `forward` with a
+  scene description younger than `AUTOBOT_NAV_FRESH_CAPTION_S` (default 15s — must sit above the eyes' real
+  perceive latency) that was captured AFTER any stuck/blocked hit (the re-look latch). Stale/missing/BADFRAME
+  vision => rotate only (turning re-acquires vision). A confirmed stuck/blocked forward runs the wall
+  protocol: back up first, then turn toward the more open side, then require a fresh look. `caption_ts`
+  records the captured FRAME's time, not the (slow) VLM completion, so freshness is the honest scene age.
+- **Measured clearance first (July 9):** before each roam decision the navigator fetches a depth-model
+  clearance for the CURRENT frame from the eyes service (`/vlm/clearance`, ~100 ms). That measurement — not
+  a VLM's language guess — is the primary PATHS/NEAREST source and counts as the fresh look by construction;
+  the caption freshness rules above are the fallback when depth is unavailable. See docs/AI_BRAIN.md.
+- **Think while rolling:** on a cortex roam tick with structured `center=open`, a fresh look, and a previous
+  confirmed 'moved', one forward step runs concurrently with the LLM call (joined before any tool executes);
+  it uses the same executor/safety/evidence path and reflexes can preempt it.
 - **Reflex:** camera looming now runs at video rate in `VisualReflex` (subscribed to the MediaHub), not on a
   slow poll; on looming it preempts the active action + stops via a thread-safe loop handoff. It is the
   fastest AVAILABLE visual reflex, not a hard real-time guarantee (it rides the cloud stream).

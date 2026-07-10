@@ -43,6 +43,11 @@ class CoreSkill(Skill):
                     self._stop, authority="anyone"),
             ToolDef(fn_schema("look", "Request a fresh camera frame to inspect on the next step.", {"type": "object", "properties": {}}),
                     self._look, authority="anyone"),
+            ToolDef(fn_schema("set_vision_focus", "Tell your eyes what to actively look for while you move (e.g. 'the cat', 'a doorway', 'my charging dock'). Every scene description will then include a FOCUS line about it. Call with empty text to stop looking for it.", {
+                "type": "object",
+                "properties": {"text": {"type": "string", "description": "What the eyes should watch for; '' clears the focus."}},
+                "required": ["text"],
+            }), self._set_vision_focus, authority="anyone"),
             ToolDef(fn_schema("say", "Speak text aloud through the robot's speaker (only if the user enabled talk).", {
                 "type": "object",
                 "properties": {"text": {"type": "string", "description": "What to say. Keep it short and natural."}},
@@ -126,6 +131,14 @@ class CoreSkill(Skill):
         self._c().flags["look"] = True
         return {"ok": True, "note": "fresh frame will be attached next step"}
 
+    async def _set_vision_focus(self, a: dict) -> dict:
+        ctx = self._c()
+        text = str(a.get("text", "")).strip()
+        if ctx.set_vision_focus is None:
+            return {"ok": False, "error": "vision focus not available in this brain mode"}
+        ctx.set_vision_focus(text)
+        return {"ok": True, "focus": text or "(cleared)"}
+
     async def _say(self, a: dict) -> dict:
         ctx = self._c()
         text = str(a.get("text", ""))
@@ -160,10 +173,25 @@ class CoreSkill(Skill):
         return {"ok": res.get("ok", False), "feature": feat, "on": on}
 
     async def _dock(self, a: dict) -> dict:
-        return {"ok": (await self._c().link.action("dock")).get("ok", False), "docking": True}
+        ctx = self._c()
+        # Park AI motion FIRST (on Air 2 'dock' releases control to the robot's onboard return-to-charger;
+        # the brain must not keep driving and re-grab control mid-docking).
+        if ctx.enter_dock_mode is not None:
+            await ctx.enter_dock_mode("dock tool")
+        return {"ok": (await ctx.link.action("dock")).get("ok", False), "docking": True}
 
     async def _undock(self, a: dict) -> dict:
-        return {"ok": (await self._c().link.action("undock")).get("ok", False), "undocking": True}
+        ctx = self._c()
+        # Prefer the brain's break-from-dock: re-takes the controller (go_home released it), refuses when
+        # battery is low, clears leftover HOLD. Falls through to a bare pulse when not actually docked.
+        if ctx.break_from_dock is not None:
+            res = await ctx.break_from_dock("undock tool")
+            if res.get("handled"):
+                return {**res, "undocking": bool(res.get("ok"))}
+        res = await ctx.link.action("undock")
+        if res.get("ok") and ctx.exit_dock_mode is not None:
+            ctx.exit_dock_mode()
+        return {"ok": res.get("ok", False), "undocking": True}
 
     async def _wake(self, a: dict) -> dict:
         return {"ok": (await self._c().link.action("wake")).get("ok", False), "waking": True}

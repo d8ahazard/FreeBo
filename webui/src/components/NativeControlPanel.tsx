@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { api } from "../api";
 import type { FeedItem, Settings, Telemetry } from "../types";
 import Joystick from "./Joystick";
@@ -12,14 +12,28 @@ import { TerminatorFeed } from "./ThoughtFeed";
 const EYE_PICKS = ["happy", "love", "curious", "surprised", "angry", "sad", "sleepy", "cool"];
 const MODE_ICON: Record<string, string> = { observe: "👁", explore: "🧭", command: "🎯", conversational: "💬" };
 
-export default function NativeControlPanel({ settings, t, feed, motionLocked = false }: {
+export default function NativeControlPanel({ settings, t, feed, motionLocked = false, streamEpoch = 0 }: {
   settings: Settings;
   t: Telemetry;
   save: (c: Partial<Settings>) => void;
   feed: FeedItem[];
   motionLocked?: boolean;
+  /** bumped by the WS layer on every (re)connect — a server restart kills the MJPEG stream and an <img>
+   *  never retries on its own, so a changed epoch re-opens it without a manual page reload. */
+  streamEpoch?: number;
 }) {
   const [imgErr, setImgErr] = useState(false);
+  const [imgRetry, setImgRetry] = useState(0);
+  // Self-heal a dead stream even without a WS reconnect (proxy hiccup, transient 5xx): back off ~3s, then
+  // change the src (cache-buster) so the browser opens a fresh MJPEG request.
+  useEffect(() => {
+    if (!imgErr) return;
+    const timer = window.setTimeout(() => {
+      setImgErr(false);
+      setImgRetry((r) => r + 1);
+    }, 3000);
+    return () => window.clearTimeout(timer);
+  }, [imgErr]);
   const connected = !!t.connected;
   const moveDisabled = !connected || motionLocked;   // E-STOP latch disables all manual motion
   const batt = typeof t.battery === "number" && t.battery >= 0 ? `${t.battery}%${t.charge === 1 ? " ⚡" : ""}` : "—";
@@ -30,7 +44,8 @@ export default function NativeControlPanel({ settings, t, feed, motionLocked = f
       <div className="relative hud-frame rounded-xl overflow-hidden border border-line bg-black aspect-video hud-glow">
         {!settings.asleep && (
           <img
-            src={api.mjpegUrl()}
+            key={`${streamEpoch}-${imgRetry}`}
+            src={`${api.mjpegUrl()}?e=${streamEpoch}&r=${imgRetry}`}
             alt="robot camera"
             onError={() => setImgErr(true)}
             onLoad={() => setImgErr(false)}

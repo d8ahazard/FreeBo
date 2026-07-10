@@ -24,7 +24,7 @@ import VoiceCommands from "./components/VoiceCommands";
 type Tab = "hud" | "memory" | "timeline" | "settings" | "calibrate";
 
 export default function App() {
-  const { settings, telemetry, brain, tts, feed, identity, approvals, overseerLog, connected, estopLatched, audioStatus, journalEvents, save } = useAutobot();
+  const { settings, telemetry, brain, tts, personas, personalities, feed, identity, approvals, overseerLog, connected, estopLatched, audioStatus, journalEvents, wsEpoch, save, refreshState } = useAutobot();
   const [tab, setTab] = useState<Tab>("hud");
   const [chat, setChat] = useState("");
   const [setupDone, setSetupDone] = useState(false);
@@ -163,7 +163,7 @@ export default function App() {
             <TimelinePanel journalEvents={journalEvents} connected={connected} />
           ) : tab === "settings" ? (
             <section className="hud-panel p-4 max-w-[560px]">
-              <ConfigPanel settings={settings} tts={tts} onSave={save} />
+              <ConfigPanel settings={settings} tts={tts} personas={personas} personalities={personalities} onSave={save} onRefresh={refreshState} />
             </section>
           ) : tab === "memory" ? (
             <section className="max-w-[900px]">
@@ -175,7 +175,7 @@ export default function App() {
                   air2 browser-bridge link uses the in-browser Agora ControlPanel. */}
               <div className="hud-panel p-3 min-w-0">
                 {settings.robot_link === "air2_native" ? (
-                  <NativeControlPanel settings={settings} t={telemetry} save={save} feed={feed} motionLocked={estopLatched} />
+                  <NativeControlPanel settings={settings} t={telemetry} save={save} feed={feed} motionLocked={estopLatched} streamEpoch={wsEpoch} />
                 ) : (
                   <ControlPanel settings={settings} t={telemetry} save={save} feed={feed} motionLocked={estopLatched} />
                 )}

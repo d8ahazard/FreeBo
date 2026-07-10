@@ -32,6 +32,17 @@ export default function VideoPanel({ t }: { t: Telemetry }) {
         pc.ontrack = (e) => {
           if (vidRef.current) vidRef.current.srcObject = e.streams[0];
         };
+        // Self-heal: a server restart kills the peer connection silently; without this the panel stayed
+        // frozen on "webrtc" until a manual page reload. Dropping back to "idle" re-runs the connect effect.
+        pc.onconnectionstatechange = () => {
+          if (pc.connectionState === "failed" || pc.connectionState === "disconnected" || pc.connectionState === "closed") {
+            if (pcRef.current === pc) {
+              pcRef.current = null;
+              setMode("idle");
+            }
+            pc.close();
+          }
+        };
         await pc.setLocalDescription(await pc.createOffer());
         await new Promise<void>((res) => {
           if (pc.iceGatheringState === "complete") return res();

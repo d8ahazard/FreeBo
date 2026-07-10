@@ -1,25 +1,29 @@
-"""FreeBo vision+reasoning service — Qwen2.5-VL (reasons about the scene, not just yes/no).
+"""FreeBo vision service — Qwen3-VL describes the scene; Depth Anything measures the clearance.
 
-This is the VISION/REASONING half of FreeBo's modular brain (hearing = faster-whisper, speech = Piper, both in
-the main app). Unlike the old moondream2 (1.8B, no reasoning), Qwen2.5-VL actually understands a scene and
-follows instructions, so it returns a real decision WITH its reasoning:
+This is the VISION half of FreeBo's modular brain (hearing = faster-whisper, speech = Piper, both in the
+main app). Two models with strictly separated jobs:
 
-    SEE   : what it actually sees
-    THINK : why it's choosing the move (avoid obstacles, head for open space, approach people, ...)
-    ACTION: forward | left | right | back | stop | none
-    EYES  : an expression
-
-Default model Qwen/Qwen2.5-VL-7B-Instruct (~16 GB fp16 — fits a 24 GB card easily). Set VLM_MODEL to
-Qwen/Qwen2.5-VL-3B-Instruct for a lighter/faster option. transformers >= 4.49 is required.
+  * SEMANTICS (Qwen3-VL): SCENE/OBJECTS/PEOPLE/FOCUS — what things are. Chosen after MiniCPM-V proved
+    spatially blind in practice AND on benchmarks (GroundingME spatial: MiniCPM-V-4.5 scores 4/100 — rank
+    24/28; the Qwen3-VL family is the top open-weight line for spatial grounding/embodied use).
+  * GEOMETRY (Depth Anything V2, metric-indoor): PATHS/NEAREST — whether the robot can DRIVE somewhere.
+    A language model guessing "blocked/open" from RGB was the root cause of phantom obstacles; monocular
+    metric depth answers that question deterministically in ~30 ms (this is the standard monocular-robot
+    approach, e.g. the Nav2 depth-AI costmap pipeline). The VLM is no longer trusted for clearance: its
+    PATHS/NEAREST lines are REPLACED by depth-derived ones whenever the depth model is available.
 
 Endpoints (Starlette):
   GET  /health
-  POST /vlm/decide   {frames_b64:[...], mode, heard, describe, persona, robot_name, directive}
-                     -> {ok, text, action, eyes, person, note}   (VLM-as-whole-brain: see + decide)
-  POST /vlm/perceive {frames_b64:[...], robot_name, persona}
-                     -> {ok, text}   (hybrid brain: concise SCENE/OBJECTS/PEOPLE/PATHS for the cortex)
-  POST /vlm/observe  {frames_b64:[...], heard, robot_name, persona}
-                     -> {ok, thoughts}   (free-form think-out-loud, for testing)
+  POST /vlm/decide    {frames_b64:[...], mode, heard, describe, persona, robot_name, directive}
+                      -> {ok, text, action, eyes, person, note}   (VLM-as-whole-brain: see + decide)
+  POST /vlm/perceive  {frames_b64:[...], robot_name, persona, focus}
+                      -> {ok, text, clearance}  (hybrid: SCENE/OBJECTS/PEOPLE + depth PATHS/NEAREST)
+  POST /vlm/clearance {frames_b64:[...]}
+                      -> {ok, left, center, right, nearest_m, close_ahead, stats, ms}   (depth only, fast)
+  POST /vlm/observe   {frames_b64:[...], heard, robot_name, persona}
+                      -> {ok, thoughts}   (free-form think-out-loud, for testing)
+  POST /tts/clone     {text, voice} -> audio/wav (24 kHz mono)   (XTTS-v2 voice clone; 503 if unavailable)
+  GET  /tts/voices    -> {ok, voices:[...]}   (clone names with a reference clip on disk)
 """
 from __future__ import annotations
 
@@ -43,7 +47,8 @@ os.environ["USE_TF"] = "0"
 os.environ["USE_FLAX"] = "0"
 os.environ["TRANSFORMERS_NO_ADVISORY_WARNINGS"] = "1"
 
-MODEL = os.environ.get("VLM_MODEL", "openbmb/MiniCPM-V-4_6")
+MODEL = os.environ.get("VLM_MODEL", "Qwen/Qwen3-VL-8B-Instruct")
+_IS_MINICPM = "minicpm" in MODEL.lower()   # MiniCPM needs its own downsample/slicing kwargs; Qwen does not
 DS = os.environ.get("VLM_DOWNSAMPLE", "16x")   # MiniCPM-V visual-token downsample; must match in generate()
 HOST = os.environ.get("VLM_HOST", "127.0.0.1")
 PORT = int(os.environ.get("VLM_PORT", "8360"))
@@ -51,9 +56,33 @@ MAX_W = int(os.environ.get("VLM_MAX_W", "640"))   # downscale frames for speed (
 MAX_SLICES = int(os.environ.get("VLM_MAX_SLICES", "2"))  # MiniCPM image slicing: fewer slices => far fewer
 #   visual tokens => faster prefill. 2 keeps a global view + light detail, plenty for obstacle/nav decisions.
 
+# --- metric depth for drivability (the navigation-grade PATHS/NEAREST source) ---
+DEPTH_MODEL = os.environ.get("VLM_DEPTH_MODEL", "depth-anything/Depth-Anything-V2-Metric-Indoor-Small-hf")
+# Thresholds in (approximate) meters. Monocular metric depth on this fisheye-ish camera is only roughly
+# scaled, so these are deliberately env-tunable; calibrated live against wall / open-floor test frames.
+DEPTH_OPEN_M = float(os.environ.get("VLM_DEPTH_OPEN_M", "1.4"))    # sector median >= this -> open
+DEPTH_BLOCK_M = float(os.environ.get("VLM_DEPTH_BLOCK_M", "0.55"))  # sector median < this -> blocked
+DEPTH_CLOSE_M = float(os.environ.get("VLM_DEPTH_CLOSE_M", "0.45"))  # center p10 < this -> close_ahead
+# Analysis band: rows of the frame that contain the drivable corridor for a 20cm-tall robot. The very top is
+# ceiling/far wall (irrelevant), the very bottom is the immediate floor at the robot's feet + the OSD strip.
+DEPTH_BAND_TOP = float(os.environ.get("VLM_DEPTH_BAND_TOP", "0.35"))
+DEPTH_BAND_BOT = float(os.environ.get("VLM_DEPTH_BAND_BOT", "0.92"))
+
+# --- XTTS-v2 voice cloning (optional; `pip install coqui-tts` in this venv) ---
+# Reference clips live in data/voices/clones/<name>/ref.wav (uploaded via the main app's
+# POST /api/voice/clone). Same repo checkout as the main app, so the directory is shared.
+from pathlib import Path  # noqa: E402
+
+_REPO = Path(__file__).resolve().parents[1]
+CLONES_DIR = Path(os.environ.get("VLM_CLONES_DIR", str(_REPO / "data" / "voices" / "clones")))
+XTTS_MODEL = os.environ.get("VLM_XTTS_MODEL", "tts_models/multilingual/multi-dataset/xtts_v2")
+
 _model = None
 _proc = None
+_depth = None   # (image_processor, depth_model) once loaded
+_xtts = None    # Coqui TTS instance once loaded; () = tried and unavailable
 _load_lock = threading.Lock()
+_xtts_gen_lock = threading.Lock()   # one synthesis at a time — shares the GPU with the VLM
 _last_turn = {"dir": "right"}
 ACTIONS = {"forward", "back", "backward", "left", "right", "stop", "none"}
 # Movement guidance (mirror of autobot/brain/motion_model.guidance_text — kept inline because this service
@@ -70,9 +99,9 @@ EYES = {"neutral", "happy", "sad", "angry", "surprised", "sleepy", "love", "dizz
 
 
 def _warmup() -> None:
-    """MiniCPM-V 4.6's `linear_attention` layers run on flash-linear-attention's Triton kernels. The first
-    call JIT-compiles them (slow, then cached on disk via TRITON_CACHE_DIR). Do it here, at load time and
-    before we serve, so the brain's first real request hits warm kernels instead of a multi-second compile."""
+    """First generation pays one-time costs (MiniCPM: Triton JIT for its linear-attention kernels; Qwen:
+    CUDA graph/kernels autotune). Do it at load time, before we serve, so the brain's first real request
+    hits warm kernels instead of a multi-second compile."""
     try:
         from PIL import Image
         t = time.time()
@@ -110,6 +139,169 @@ def load_model():
         _warmup()
 
 
+def load_depth():
+    """Load the metric depth model (tiny: ~25M params). Fail-soft: on any error the service keeps serving
+    and clearance simply reports unavailable — the brain then falls back to VLM-text clearance."""
+    global _depth
+    if _depth is not None:
+        return _depth
+    with _load_lock:
+        if _depth is not None:
+            return _depth
+        try:
+            from transformers import AutoImageProcessor, AutoModelForDepthEstimation
+            print(f"[vlm] loading depth model {DEPTH_MODEL} ...", flush=True)
+            p = AutoImageProcessor.from_pretrained(DEPTH_MODEL)
+            m = AutoModelForDepthEstimation.from_pretrained(DEPTH_MODEL).to("cuda").eval()
+            _depth = (p, m)
+            print("[vlm] depth ready", flush=True)
+        except Exception as e:  # noqa: BLE001
+            print(f"[vlm] depth model unavailable ({type(e).__name__}: {e})", flush=True)
+            _depth = ()
+    return _depth
+
+
+def _depth_map(img):
+    """Metric depth (meters, HxW numpy) for a PIL image. fp32 — the model is tiny, no need for tricks."""
+    import torch
+    p, m = _depth
+    inputs = p(images=img, return_tensors="pt").to("cuda")
+    with torch.no_grad():
+        out = m(**inputs)
+    d = torch.nn.functional.interpolate(out.predicted_depth.unsqueeze(1), size=(img.height, img.width),
+                                        mode="bicubic", align_corners=False)[0, 0]
+    return d.cpu().numpy()
+
+
+def _classify_m(p50: float) -> str:
+    if p50 < DEPTH_BLOCK_M:
+        return "blocked"
+    if p50 >= DEPTH_OPEN_M:
+        return "open"
+    return "partial"
+
+
+def clearance(frames_b64) -> dict:
+    """Deterministic drivability from monocular metric depth: split the drive-corridor band of the frame
+    into left/center/right sectors and classify each by its median depth. NOT a language model's opinion —
+    the same frame always yields the same answer, in ~30 ms."""
+    if not load_depth():
+        return {"ok": False, "error": "depth model unavailable"}
+    if not frames_b64:
+        return {"ok": False, "error": "no frame"}
+    import numpy as np
+    t0 = time.time()
+    img = _img(frames_b64[-1])
+    d = _depth_map(img)
+    h, w = d.shape
+    band = d[int(h * DEPTH_BAND_TOP):int(h * DEPTH_BAND_BOT), :]
+    out: dict = {"ok": True}
+    stats: dict = {}
+    for name, sec in (("left", band[:, : w // 3]), ("center", band[:, w // 3: 2 * w // 3]),
+                      ("right", band[:, 2 * w // 3:])):
+        p10, p50, p90 = (float(np.percentile(sec, q)) for q in (10, 50, 90))
+        out[name] = _classify_m(p50)
+        stats[name] = {"p10": round(p10, 2), "p50": round(p50, 2), "p90": round(p90, 2)}
+    nearest = stats["center"]["p10"]
+    out.update(nearest_m=nearest, close_ahead=nearest < DEPTH_CLOSE_M, stats=stats,
+               ms=round((time.time() - t0) * 1000.0, 1))
+    return out
+
+
+def _clearance_lines(c: dict) -> tuple[str, str]:
+    """Render a depth clearance as the same PATHS/NEAREST lines the brain's parser already understands, so
+    depth truth drops into the existing caption pipeline unchanged."""
+    paths = f"PATHS: left={c['left']} center={c['center']} right={c['right']}"
+    n = float(c["nearest_m"])
+    if c["center"] == "open" and n >= 1.5:
+        nearest = f"NEAREST: none (clear for ~{n:.1f}m ahead)"
+    elif n < 0.15:
+        nearest = "NEAREST: obstacle touching, directly ahead"
+    elif n < 0.5:
+        nearest = f"NEAREST: obstacle very close (~{n:.1f}m) ahead"
+    elif n < 1.5:
+        nearest = f"NEAREST: obstacle near (~{n:.1f}m) ahead"
+    else:
+        nearest = f"NEAREST: nothing within ~{n:.1f}m ahead"
+    return paths, nearest
+
+
+def _merge_depth_lines(text: str, c: dict) -> str:
+    """Replace the VLM's guessed PATHS/NEAREST lines with depth-measured ones (the VLM is not trusted for
+    geometry). FOCUS stays last so cortex-requested detail remains at the end of the caption."""
+    lines = [ln for ln in text.splitlines()
+             if not ln.strip().upper().startswith(("PATHS:", "NEAREST:"))]
+    paths, nearest = _clearance_lines(c)
+    focus = [ln for ln in lines if ln.strip().upper().startswith("FOCUS:")]
+    rest = [ln for ln in lines if not ln.strip().upper().startswith("FOCUS:")]
+    return "\n".join(rest + [paths, nearest] + focus)
+
+
+def load_xtts():
+    """Lazy-load XTTS-v2. Fail-soft: if coqui-tts isn't installed (or the model can't load), the endpoint
+    503s and the main app's tts falls back to Piper — cloning is an upgrade, never a point of failure."""
+    global _xtts
+    if _xtts is not None:
+        return _xtts
+    with _load_lock:
+        if _xtts is not None:
+            return _xtts
+        try:
+            os.environ.setdefault("COQUI_TOS_AGREED", "1")
+            from TTS.api import TTS as CoquiTTS
+            print(f"[xtts] loading {XTTS_MODEL} (first run downloads ~2 GB) ...", flush=True)
+            t = time.time()
+            _xtts = CoquiTTS(XTTS_MODEL).to("cuda")
+            print(f"[xtts] ready in {time.time() - t:.1f}s", flush=True)
+        except Exception as e:  # noqa: BLE001
+            print(f"[xtts] unavailable ({type(e).__name__}: {e}) — pip install coqui-tts", flush=True)
+            _xtts = ()
+    return _xtts
+
+
+def clone_voice_names() -> list[str]:
+    """Clone names = subdirectories of CLONES_DIR that contain a reference clip."""
+    try:
+        return sorted(d.name for d in CLONES_DIR.iterdir()
+                      if d.is_dir() and any(d.glob("ref.*")))
+    except OSError:
+        return []
+
+
+def _clone_ref(voice: str) -> str | None:
+    d = CLONES_DIR / voice
+    if not d.is_dir():
+        return None
+    for p in sorted(d.glob("ref.*")):
+        return str(p)
+    return None
+
+
+def tts_clone(text: str, voice: str) -> bytes | None:
+    """Synthesize `text` in the cloned voice -> WAV bytes (24 kHz mono, XTTS native rate). The caller
+    (autobot/brain/tts.py) runs its own ffmpeg conversion + FX, so no resampling here."""
+    if not load_xtts():
+        return None
+    ref = _clone_ref(voice)
+    if not ref or not (text or "").strip():
+        return None
+    import io as _io
+    import wave
+
+    import numpy as np
+    with _xtts_gen_lock:
+        pcm = _xtts.tts(text=text.strip(), speaker_wav=ref, language="en")
+    a = np.asarray(pcm, dtype=np.float32)
+    a = np.clip(a, -1.0, 1.0)
+    buf = _io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(24000)
+        w.writeframes((a * 32767.0).astype(np.int16).tobytes())
+    return buf.getvalue()
+
+
 def _img(b64: str):
     from PIL import Image
     im = Image.open(io.BytesIO(base64.b64decode(b64))).convert("RGB")
@@ -122,14 +314,16 @@ def _gen(img, prompt: str, max_new_tokens: int = 160) -> str:
     import torch
     messages = [{"role": "user", "content": [
         {"type": "image", "image": img}, {"type": "text", "text": prompt}]}]
-    # downsample_mode / max_slice_nums are image-processor kwargs: pass them via processor_kwargs (in
-    # transformers 5.x loose **kwargs here are deprecated). downsample_mode is repeated to generate() below
-    # because the model must merge visual tokens the same way the processor sliced them.
+    # MiniCPM-only: downsample_mode / max_slice_nums are image-processor kwargs passed via processor_kwargs
+    # (transformers 5.x deprecates loose **kwargs). downsample_mode is repeated to generate() because the
+    # model must merge visual tokens the same way the processor sliced them. Qwen3-VL needs neither.
+    tmpl_kw = {"processor_kwargs": {"downsample_mode": DS, "max_slice_nums": MAX_SLICES}} if _IS_MINICPM else {}
+    gen_kw = {"downsample_mode": DS} if _IS_MINICPM else {}
     inputs = _proc.apply_chat_template(
         messages, tokenize=True, add_generation_prompt=True, return_dict=True, return_tensors="pt",
-        processor_kwargs={"downsample_mode": DS, "max_slice_nums": MAX_SLICES}).to(_model.device)
+        **tmpl_kw).to(_model.device)
     with torch.no_grad():
-        out = _model.generate(**inputs, downsample_mode=DS, max_new_tokens=max_new_tokens, do_sample=False)
+        out = _model.generate(**inputs, **gen_kw, max_new_tokens=max_new_tokens, do_sample=False)
     trimmed = [o[len(i):] for i, o in zip(inputs.input_ids, out)]
     return _proc.batch_decode(trimmed, skip_special_tokens=True,
                               clean_up_tokenization_spaces=False)[0].strip()
@@ -245,25 +439,66 @@ def decide(frames_b64, mode: str = "explore", heard: str = "", language: str = "
 
 
 PERCEIVE_PROMPT = (
-    "You are the eyes of {name}, a small curious two-wheeled companion robot. Look at this camera frame and "
-    "describe it for the robot's brain. Reply in EXACTLY these four short labeled lines, nothing else:\n"
+    "You are the navigation eyes of {name}, a small two-wheeled robot 20cm tall, camera near the floor. "
+    "Look at this camera frame.\n"
+    "If the image is grey static, blank, garbled, or noise (a BROKEN video frame, not a real scene), reply "
+    "with EXACTLY one word: BADFRAME — and nothing else. A dark room or a close-up of a wall/floor IS a real "
+    "scene: describe it normally (e.g. PATHS: center=blocked), never as BADFRAME.\n"
+    "Otherwise reply in EXACTLY these five labeled lines, nothing else:\n"
     "SCENE: <one sentence: the kind of room/space and overall layout>\n"
     "OBJECTS: <notable things you see, comma-separated; or 'nothing notable'>\n"
-    "PEOPLE: <people and what they're doing; or 'none'>\n"
-    "PATHS: <where the open floor / clear directions are (left/center/right), doorways/openings, and any "
-    "obstacle or wall that is close ahead>")
+    "PEOPLE: <people or pets and what they're doing; or 'none'>\n"
+    "PATHS: left=<open|partial|blocked> center=<open|partial|blocked> right=<open|partial|blocked>\n"
+    "NEAREST: <the single closest obstacle in the robot's way and its rough distance: touching | very close "
+    "(under 0.5m) | near (0.5-1.5m) | far (over 1.5m); or 'none'>\n"
+    "The PATHS line MUST use exactly that key=value format — for example: "
+    "'PATHS: left=open center=partial right=blocked'. "
+    "'open' means several meters of clear drivable floor that direction, 'partial' means some floor but "
+    "furniture/clutter within about a meter, 'blocked' means a wall or obstacle immediately there. "
+    "Judge from the FLOOR the robot can drive on, not table/counter surfaces.")
 
 
-def perceive(frames_b64, robot_name: str = "FreeBo", persona: str = "") -> dict:
+_PERCEIVE_LABELS = ("SCENE:", "OBJECTS:", "PEOPLE:", "PATHS:", "NEAREST:", "FOCUS:")
+
+
+def _clean_perceive(text: str) -> str:
+    """Keep only the labeled answer lines. The model sometimes echoes prompt instructions or the camera's
+    OSD watermark after its answer — junk that pollutes the cortex's 'what I see' and the parser."""
+    t = (text or "").strip()
+    if "BADFRAME" in t.upper() and len(t) < 40:
+        return "BADFRAME"
+    kept = [ln.strip() for ln in t.splitlines() if ln.strip().upper().startswith(_PERCEIVE_LABELS)]
+    return "\n".join(kept) if kept else t
+
+
+def perceive(frames_b64, robot_name: str = "FreeBo", persona: str = "", focus: str = "") -> dict:
     """Hybrid-brain perception: a concise, navigation+companion oriented scene description for the tool-calling
-    cortex to read as its eyes. No move decision here — just see + describe."""
+    cortex to read as its eyes. No move decision here — just see + describe. `focus` is an optional extra
+    instruction from the cortex (e.g. 'look for the cat') appended as a FOCUS line request.
+
+    Geometry override: when the depth model is up, the VLM's PATHS/NEAREST lines are REPLACED with
+    depth-measured ones (the VLM guesses geometry; depth measures it), and the structured clearance rides
+    along in the response for callers that want numbers instead of text."""
     load_model()
     if not frames_b64:
         return {"ok": True, "text": "", "blind": True}
     img = _img(frames_b64[-1])
     name = robot_name or "FreeBo"
-    text = _gen(img, PERCEIVE_PROMPT.format(name=name), max_new_tokens=130)
-    return {"ok": True, "text": text.strip()}
+    prompt = PERCEIVE_PROMPT.format(name=name)
+    if focus:
+        prompt += ("\nAdditionally, after the other lines add:\n"
+                   f"FOCUS: <specifically: {focus[:200]} — report what you see about that, or 'not seen'>")
+    text = _clean_perceive(_gen(img, prompt, max_new_tokens=160))
+    clr = None
+    if text != "BADFRAME":   # a garbled frame gives garbage depth too — keep the sentinel authoritative
+        try:
+            c = clearance(frames_b64)
+            if c.get("ok"):
+                clr = c
+                text = _merge_depth_lines(text, c)
+        except Exception as e:  # noqa: BLE001 — depth is an upgrade, never a point of failure
+            print(f"[vlm] clearance failed ({type(e).__name__}: {e})", flush=True)
+    return {"ok": True, "text": text, "clearance": clr}
 
 
 def observe(frames_b64, heard: str = "", robot_name: str = "FreeBo", persona: str = "") -> dict:
@@ -293,11 +528,28 @@ def _build_app():
 
     from starlette.applications import Starlette
     from starlette.requests import Request
-    from starlette.responses import JSONResponse
+    from starlette.responses import JSONResponse, Response
     from starlette.routing import Route
 
     async def health(request: Request):
-        return JSONResponse({"ok": _model is not None, "model": MODEL, "ver": "minicpm-v-4.6"})
+        return JSONResponse({"ok": _model is not None, "model": MODEL, "depth_model": DEPTH_MODEL,
+                             "depth_ok": bool(_depth), "xtts_ok": bool(_xtts),
+                             "clone_voices": clone_voice_names(), "ver": "qwen3-vl+depth"})
+
+    async def tts_clone_ep(request: Request):
+        body = await request.json()
+        text, voice = str(body.get("text", "")), str(body.get("voice", ""))
+        if not text.strip() or not voice.strip():
+            return JSONResponse({"ok": False, "error": "text and voice required"}, status_code=400)
+        wav = await asyncio.to_thread(tts_clone, text, voice)
+        if not wav:
+            why = ("no reference clip for voice " + repr(voice) if load_xtts()
+                   else "xtts unavailable (pip install coqui-tts in the eyes venv)")
+            return JSONResponse({"ok": False, "error": why}, status_code=503)
+        return Response(content=wav, media_type="audio/wav")
+
+    async def tts_voices(request: Request):
+        return JSONResponse({"ok": True, "voices": clone_voice_names()})
 
     async def vlm_observe(request: Request):
         body = await request.json()
@@ -308,7 +560,13 @@ def _build_app():
     async def vlm_perceive(request: Request):
         body = await request.json()
         res = await asyncio.to_thread(perceive, body.get("frames_b64") or [],
-                                      body.get("robot_name", "FreeBo"), body.get("persona", ""))
+                                      body.get("robot_name", "FreeBo"), body.get("persona", ""),
+                                      body.get("focus", ""))
+        return JSONResponse(res)
+
+    async def vlm_clearance(request: Request):
+        body = await request.json()
+        res = await asyncio.to_thread(clearance, body.get("frames_b64") or [])
         return JSONResponse(res)
 
     async def vlm_decide(request: Request):
@@ -324,10 +582,14 @@ def _build_app():
         Route("/vlm/decide", vlm_decide, methods=["POST"]),
         Route("/vlm/observe", vlm_observe, methods=["POST"]),
         Route("/vlm/perceive", vlm_perceive, methods=["POST"]),
+        Route("/vlm/clearance", vlm_clearance, methods=["POST"]),
+        Route("/tts/clone", tts_clone_ep, methods=["POST"]),
+        Route("/tts/voices", tts_voices, methods=["GET"]),
     ])
 
 
 if __name__ == "__main__":
     import uvicorn
     load_model()   # preload before serving so the download/load happens once, not racing on the first requests
+    load_depth()   # tiny; loads in seconds and makes the first clearance call fast
     uvicorn.run(_build_app(), host=HOST, port=PORT)

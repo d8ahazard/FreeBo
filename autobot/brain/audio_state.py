@@ -40,6 +40,19 @@ def begin_playback(text: str, seconds: float, canceller: Optional[Callable[[], N
     return gen
 
 
+def extend_playback(generation: int, extra_seconds: float) -> None:
+    """Lengthen the ACTIVE clip's echo-gate window (sentence-streaming TTS queues chunks behind the first
+    clip, so the reply's total duration isn't known up front). No-op for a stale generation. The window is
+    still hard-capped at MAX_GATE_S from now — a runaway stream can never deafen the robot for minutes."""
+    global _speaking_until
+    with _lock:
+        if generation != _generation:
+            return
+        extra = min(max(0.0, extra_seconds), MAX_GATE_S)
+        base = max(_speaking_until, time.time())
+        _speaking_until = min(base + extra, time.time() + MAX_GATE_S + TAIL_S)
+
+
 def set_canceller(generation: int, canceller: Optional[Callable[[], None]]) -> None:
     """Attach/replace the canceller for `generation` IF it is still the active clip (else no-op)."""
     global _canceller

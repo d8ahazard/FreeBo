@@ -63,6 +63,15 @@ Fixes (DO NOT REGRESS):
 
 Verified: single sidecar, `connected=True` held steady, 0 new send errors over a multi-minute window.
 
+A second lifecycle killer (same symptom, different cause): the sidecar was spawned with `text=True` but no
+explicit encoding, so Python decoded its stdout with the Windows locale codec (cp1252). A robot telemetry
+byte cp1252 can't map (seen live: `0x90`) raised `UnicodeDecodeError` inside the stdout reader thread —
+crashing `_serve`, killing + respawning the sidecar every ~17s. Every respawn re-logged into RTM and reset
+telemetry, so `status_age` never stayed under the freshness budget → permanent "stale telemetry" motion
+block (and the sidecar always looked freshly-latched → `synchronized=false`). Fix (DO NOT REGRESS): the
+`subprocess.Popen` in `RtmNode._serve` pins `encoding="utf-8", errors="replace"` — Node emits UTF-8, and a
+garbled byte must be cosmetic, never fatal.
+
 ## Control protocol (RTM) — KEEPALIVE IS REQUIRED, not reconnect
 
 The robot drops the control session without a steady heartbeat. The sidecar (`rtm_sidecar.js`) sends:
@@ -76,11 +85,15 @@ Drive speed IS graded: `ly`/`rx` magnitude (0..1) × 100, clamped to `config.max
 
 **Control suppresses the robot's autonomy.** While we hold the keepalive (101005) heartbeat, the robot stays
 in remote-controlled mode and will NOT run its onboard low-battery return-to-dock — it'll drain out on the
-floor. To hand control back: `release` (stop the heartbeat, stay logged in for telemetry) / `resume` (re-claim)
-/ `dock_release` aka the `go_home` action (dock + release). Auto-dock (`_maybe_autodock`) now uses `go_home`
-so the robot docks itself while it still has charge. NOTE: a dead robot (0%) can't move regardless — release
-won't help at 0%; it must be charged manually. Edge case: a token-expiry reconnect re-claims control via
-`startControlCadence()` — fine in normal use, but if it preempts an in-progress go-home, dock again.
+floor. To hand control back: `release` (stop the heartbeat, stay logged in for telemetry) / `resume` (re-claim).
+Because of this, **`dock` on the Air 2 native link ALWAYS means dock + release** (`dock_release` / `go_home`
+are aliases): every dock request — AI tool, voice HOME, UI, autodock — hands control back so onboard docking
+actually runs; the brain is parked in "dock mode" (no AI motion) meanwhile. `undock` is a ticketed short
+forward pulse (~0.6 s at ly=0.5, self-zeroing) off the pad; the recharge-resume manager in `server.py` uses
+`connection("start")` + `undock` when battery ≥ `resume_pct` to hand the floor back to the brain. NOTE: a
+dead robot (0%) can't move regardless — release won't help at 0%; it must be charged manually. Edge case: a
+token-expiry reconnect re-claims control via `startControlCadence()` — fine in normal use, but if it preempts
+an in-progress go-home, the autodock manager re-sends `go_home` on its retry cadence (~2 min).
 
 ## Media plane (RTC) — stall watchdog (fixes "had to sleep/wake")
 
@@ -88,10 +101,21 @@ ICE consent (aioice STUN) can fail mid-session (`TransactionTimeout`); the media
 goes blind → motion stops. The receiver runs a **frame-stall watchdog**: if no decoded frame for ~6 s it
 tears down and `_run_forever` rejoins automatically — no manual sleep/wake.
 
-White / distorted frames are **packet-loss corruption**: an H265 access unit decoded with a missing RTP
-packet produces garbage. The receiver now:
+White / grey / distorted frames are **packet-loss corruption**: an H265 access unit decoded with a missing
+RTP packet produces garbage. The receiver now:
 - tracks RTP sequence numbers per SSRC and **drops an access unit if a packet gap occurred inside it**,
-- **skips frames until the first keyframe** (decoding P-frames with no I-reference = garbage).
+- **skips frames until the first keyframe** (decoding P-frames with no I-reference = garbage),
+- **re-gates after loss**: a dropped AU breaks the decoder's reference chain, so decoding the FOLLOWING
+  complete P-frames still yields grey macroblock soup until the next IRAP. On loss the receiver clears the
+  keyframe gate and recreates that SSRC's decoder, dropping P-frames until a fresh keyframe arrives
+  (`frames_dropped_awaiting_kf`, `loss_regate_count`). If no keyframe lands within ~8 s it forces the rejoin
+  path (fresh GOP),
+- **quality-gates decoded frames** (belt-and-braces): a cheap corruption check (fraction of flat,
+  chroma-neutral, mid-grey 8-px blocks on a 96x72 downscale) tags `VideoFrame.degraded`. Degraded frames
+  still count for stream liveness, but `MediaHub.latest_sample()` / `latest_video_jpeg()` keep serving the
+  last GOOD frame (whose age honestly grows, which is exactly what the brain's stale-video guard should
+  see), and the looming reflex + SLAM skip them — captioning, motion evidence and the UI never consume
+  garbage. Episodes are journaled as `vision.frame_degraded` (debounced).
 
 ## Telemetry — robot pushes COMPRESSED RAW RTM messages (this is the gotcha)
 

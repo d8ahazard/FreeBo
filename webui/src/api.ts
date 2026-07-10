@@ -25,6 +25,20 @@ export const api = {
   saveSettings(changes: Partial<Settings>) {
     return jpost("/api/settings", changes);
   },
+  // One-click Piper voice fetch (persona packs / voice picker). Server downloads .onnx + config off-loop.
+  downloadVoice(voice: string) {
+    return jpost("/api/voice/download", { voice });
+  },
+  // Upload a reference clip (raw audio body) to create an XTTS clone voice: selectable as `clone:<name>`.
+  async uploadCloneVoice(name: string, clip: Blob) {
+    try {
+      const r = await fetch(`/api/voice/clone?name=${encodeURIComponent(name)}`, { method: "POST", body: clip });
+      const data = await r.json().catch(() => ({}));
+      return { ...data, _status: r.status, _ok: r.ok };
+    } catch (e) {
+      return { _status: 0, _ok: false, error: String(e) };
+    }
+  },
   estop() {
     return jpost("/api/estop", {});
   },

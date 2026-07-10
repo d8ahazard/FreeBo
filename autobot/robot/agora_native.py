@@ -54,6 +54,30 @@ _AUDIO_EXTS = [
 ]
 
 
+def _frame_degraded(bgr) -> bool:
+    """Cheap post-decode corruption check (belt-and-braces with the loss re-gate). Broken-reference HEVC
+    decode produces frames dominated by FLAT, CHROMA-NEUTRAL, MID-GREY macroblocks — real indoor scenes,
+    even a blank wall close-up, keep lighting gradients and some color cast. Downscale to 96x72, grid into
+    8px blocks, and flag the frame only when >70% of blocks are simultaneously flat (std < 2.5), neutral
+    (channels within 6 of each other) and mid-luma (100..170). ~0.1 ms on the downscaled image."""
+    try:
+        import cv2
+        import numpy as np
+        small = cv2.resize(bgr, (96, 72), interpolation=cv2.INTER_AREA)
+        b = small[..., 0].astype(np.int16)
+        g = small[..., 1].astype(np.int16)
+        r = small[..., 2].astype(np.int16)
+        neutral = (np.abs(b - g) < 6) & (np.abs(g - r) < 6)
+        grey = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+        gb = grey.reshape(9, 8, 12, 8).swapaxes(1, 2)              # (9, 12, 8, 8) blocks
+        flat = gb.std(axis=(2, 3)) < 2.5
+        mid = (gb.mean(axis=(2, 3)) > 100) & (gb.mean(axis=(2, 3)) < 170)
+        neut = neutral.reshape(9, 8, 12, 8).swapaxes(1, 2).mean(axis=(2, 3)) > 0.9
+        return float((flat & mid & neut).mean()) > 0.70
+    except Exception:  # noqa: BLE001 — never let the gate break decode
+        return False
+
+
 def build_rtp_capabilities(send_audio: bool = True) -> dict:
     """rtpCapabilities for the RTC join. Starts from the browser's proven caps (so video reception is
     unchanged) and ALWAYS declares RECV audio codecs + the audio header extensions the gateway lists.
@@ -135,6 +159,13 @@ class AgoraNativeReceiver:
         self._au_lost: dict[int, bool] = {}   # ssrc -> current AU saw a gap
         self._got_kf: dict[int, bool] = {}    # ssrc -> have we seen a keyframe yet (gate P-frames)
         self._last_frame_ts = 0.0             # monotonic of last decoded video frame (stall watchdog)
+        # Loss re-gating: after a lost AU the decoder's reference chain is broken — we drop P-frames until the
+        # next IRAP instead of decoding grey macroblock soup. `_kf_wait_since` times how long we've been blind
+        # waiting for that keyframe (the session loop forces a rejoin if it takes too long).
+        self._kf_wait_since = 0.0
+        self.frames_dropped_awaiting_kf = 0
+        self.loss_regate_count = 0
+        self.frames_degraded = 0              # frames that failed the post-decode corruption check
         # telemetry parsed off the gateway signaling WS (battery/motion/sensors); unknown types logged once
         self.telemetry: dict[str, Any] = {}
         self._seen_types: set[str] = set()
@@ -221,6 +252,7 @@ class AgoraNativeReceiver:
         self._last_seq.clear()
         self._vdec.clear()
         self._primary_video_ssrc = None
+        self._kf_wait_since = 0.0
 
     # ---- one session ----
     async def _run_once(self) -> None:
@@ -366,6 +398,12 @@ class AgoraNativeReceiver:
                     if idle > grace:
                         self.error = "video stalled — rejoining"
                         break
+                # loss re-gate escape hatch: if we've been blind waiting for a keyframe after packet loss for
+                # too long (the robot isn't sending IRAPs often enough), rejoin — that forces a fresh GOP.
+                if self._kf_wait_since and (time.monotonic() - self._kf_wait_since) > 8.0:
+                    self._kf_wait_since = 0.0
+                    self.error = "no keyframe after loss — rejoining"
+                    break
                 if time.time() - last_ping > 5:
                     last_ping = time.time()
                     try:
@@ -562,10 +600,21 @@ class AgoraNativeReceiver:
             if not annexb:
                 return
             if lost:
-                return                       # corrupt AU — skip (prevents white/garbage frames)
+                # Corrupt AU — skip it AND re-gate on the next keyframe: the reference chain is now broken,
+                # so decoding the FOLLOWING complete P-frames would still produce grey macroblock soup until
+                # the next IRAP. Drop the decoder so stale references can't leak into the fresh GOP.
+                if self._got_kf.get(p.ssrc):
+                    self.loss_regate_count += 1
+                    self._got_kf[p.ssrc] = False
+                    self._vdec.pop(p.ssrc, None)
+                    if not self._kf_wait_since:
+                        self._kf_wait_since = time.monotonic()
+                return
             if keyframe:
                 self._got_kf[p.ssrc] = True
+                self._kf_wait_since = 0.0
             if not self._got_kf.get(p.ssrc):
+                self.frames_dropped_awaiting_kf += 1
                 return                       # no I-frame yet — P-frames would decode to garbage
             self._decode_video(p.ssrc, annexb, p.timestamp, keyframe)
 
@@ -588,11 +637,31 @@ class AgoraNativeReceiver:
                         self.error = f"to_ndarray: {type(e).__name__}: {e}"
                     if bgr is None:
                         continue
+                    degraded = _frame_degraded(bgr)
+                    if degraded:
+                        self.frames_degraded += 1
+                        self._note_degraded_frame()
                     self._seq += 1
-                    self._last_frame_ts = time.monotonic()   # feed the stall watchdog
+                    self._last_frame_ts = time.monotonic()   # feed the stall watchdog (liveness, even degraded)
                     self.hub.publish_video(VideoFrame(
                         bgr=bgr, width=fr.width, height=fr.height, seq=self._seq,
-                        rtp_ts=rtp_ts, wall_ts=time.monotonic(), keyframe=keyframe, annexb=annexb))
+                        rtp_ts=rtp_ts, wall_ts=time.monotonic(), keyframe=keyframe, annexb=annexb,
+                        degraded=degraded))
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _note_degraded_frame(self) -> None:
+        """Journal a corruption episode (debounced to once per 10s — a bad GOP is many frames)."""
+        now = time.monotonic()
+        if now - getattr(self, "_degraded_note_ts", 0.0) < 10.0:
+            return
+        self._degraded_note_ts = now
+        print(f"[agora-native] degraded frame detected (total={self.frames_degraded}) — "
+              f"withheld from vision/evidence", flush=True)
+        try:
+            from .. import observability as _obs
+            _obs.emit(_obs.CAT_VISION, "frame_degraded", "agora_native",
+                      outcome="withheld", detail=f"total={self.frames_degraded}")
         except Exception:  # noqa: BLE001
             pass
 

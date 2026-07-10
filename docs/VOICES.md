@@ -34,6 +34,23 @@ Voices land in `data/voices/*.onnx` (gitignored). Then pick one in the UI **Conf
 Browse the full open collection at <https://huggingface.co/rhasspy/piper-voices>. Any `.onnx` + `.onnx.json`
 pair placed in `data/voices/` is auto-detected.
 
+## Voice effects (make it sound like the Terminator)
+
+`voice_fx` (UI **Config → Voice effect**, or `AUTOBOT_VOICE_FX`) applies a post-synthesis ffmpeg filter
+chain to WHATEVER engine/voice is selected, so it stacks with any Piper voice:
+
+| fx | what it does | recipe |
+|----|--------------|--------|
+| `terminator` | pitch down ~4 semitones + tight metallic doubling + compression | pair with a deep male voice: `python scripts/get_voice.py ryan`, select `en_US-ryan-high`, set fx=terminator |
+| `chipmunk` | pitch up + tempo-corrected | any voice |
+| `demon` | very deep + roomy echo | any voice |
+
+The chains live in `FX_FILTERS` in [autobot/brain/tts.py](../autobot/brain/tts.py) (tempo is corrected after
+the `asetrate` pitch shift, so speech speed stays natural). A TRUE Arnold voice would need a voice-cloning
+service (RVC / XTTS) — through the robot's 8 kHz speaker the pitch+FX route gets most of the effect for a
+fraction of the compute. Personality (how it TALKS — see [AI_BRAIN.md](AI_BRAIN.md)) is a separate,
+independent setting: aggro + terminator is a valid (and excellent) combination.
+
 ## Install Piper
 
 - Binary: download `piper` from <https://github.com/rhasspy/piper/releases> and put it on your PATH, or

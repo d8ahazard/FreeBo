@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
-import type { Settings, TtsState } from "../types";
+import { api } from "../api";
+import type { PersonaPack, Settings, TtsState } from "../types";
 
 function Field({ label, children }: { label: string; children: React.ReactNode }) {
   return (
@@ -12,15 +13,105 @@ function Field({ label, children }: { label: string; children: React.ReactNode }
 
 const input = "w-full bg-card2 border border-line rounded-lg px-3 py-2 text-sm";
 
+// Display labels only — the preset LISTS come from the server (/api/state), so an unknown name still renders.
+const PERSONALITY_LABELS: Record<string, string> = {
+  friendly: "Friendly (default)",
+  bubbly: "Bubbly — extra enthusiastic",
+  aggro: "Aggro — grumpy, swears at walls",
+  terminator: "Terminator — blunt, deadpan menace",
+  butler: "Butler — dry British politeness",
+  hal: "HAL — serene, quietly ominous",
+  samantha: "Samantha — warm and curious",
+  suave: "Suave — flamboyant Spanish charm",
+};
+
+const FX_LABELS: Record<string, string> = {
+  none: "None",
+  terminator: "Terminator — deep + metallic",
+  chipmunk: "Chipmunk — high + fast",
+  demon: "Demon — very deep + echo",
+  hal: "HAL — slow, calm, faint reverb",
+  jarvis: "Jarvis — crisp + polished",
+};
+
 export default function ConfigPanel({
   settings,
   tts,
+  personas,
+  personalities,
   onSave,
+  onRefresh,
 }: {
   settings: Settings;
   tts: TtsState | null;
+  personas: PersonaPack[];
+  personalities: string[];
   onSave: (changes: Partial<Settings>) => void;
+  onRefresh: () => void | Promise<void>;
 }) {
+  // persona pack apply / voice download progress (packId or voice id -> busy), + last error surface
+  const [busyPack, setBusyPack] = useState<string | null>(null);
+  const [voiceErr, setVoiceErr] = useState<string | null>(null);
+  const [customVoice, setCustomVoice] = useState("");
+
+  const applyPack = async (p: PersonaPack) => {
+    setBusyPack(p.id);
+    setVoiceErr(null);
+    try {
+      if (!p.voice_installed) {
+        const r = await api.downloadVoice(p.voice);
+        if (!r.ok) {
+          setVoiceErr(r.error || `voice download failed (HTTP ${r._status})`);
+          return;
+        }
+      }
+      onSave({ voice: p.voice, voice_fx: p.voice_fx, personality: p.personality, persona: p.persona, tts_engine: "piper" });
+      await onRefresh();
+    } finally {
+      setBusyPack(null);
+    }
+  };
+
+  const downloadCustomVoice = async () => {
+    const v = customVoice.trim();
+    if (!v) return;
+    setBusyPack("__custom__");
+    setVoiceErr(null);
+    try {
+      const r = await api.downloadVoice(v);
+      if (!r.ok) {
+        setVoiceErr(r.error || `voice download failed (HTTP ${r._status})`);
+        return;
+      }
+      setCustomVoice("");
+      await onRefresh();
+    } finally {
+      setBusyPack(null);
+    }
+  };
+
+  // XTTS voice cloning: name + a short reference clip -> selectable `clone:<name>` voice
+  const [cloneName, setCloneName] = useState("");
+  const [cloneFile, setCloneFile] = useState<File | null>(null);
+  const uploadClone = async () => {
+    if (!cloneName.trim() || !cloneFile) return;
+    setBusyPack("__clone__");
+    setVoiceErr(null);
+    try {
+      const r = await api.uploadCloneVoice(cloneName.trim(), cloneFile);
+      if (!r.ok) {
+        setVoiceErr(r.error || `clone upload failed (HTTP ${r._status})`);
+        return;
+      }
+      onSave({ tts_engine: "xtts", voice: r.voice ?? `clone:${cloneName.trim()}` });
+      setCloneName("");
+      setCloneFile(null);
+      await onRefresh();
+    } finally {
+      setBusyPack(null);
+    }
+  };
+
   // local draft for connection fields (saved on button); behavior saves immediately
   const [draft, setDraft] = useState({
     ai_base_url: settings.ai_base_url,
@@ -112,6 +203,7 @@ export default function ConfigPanel({
           <Field label="Voice engine">
             <select className={input} value={settings.tts_engine} onChange={(e) => onSave({ tts_engine: e.target.value as Settings["tts_engine"] })}>
               <option value="piper">Piper (local neural)</option>
+              <option value="xtts">XTTS (cloned voices, GPU eyes service)</option>
               <option value="os">OS voice</option>
             </select>
           </Field>
@@ -122,6 +214,43 @@ export default function ConfigPanel({
             </select>
           </Field>
         </div>
+        {tts?.voice_missing && (
+          <div className="text-xs text-warn">
+            Selected voice “{settings.voice}” isn’t downloaded — using a fallback voice. Download it below or pick another.
+          </div>
+        )}
+        <Field label="Voice effect (applied to any engine/voice)">
+          <select className={input} value={settings.voice_fx ?? "none"} onChange={(e) => onSave({ voice_fx: e.target.value })}>
+            {(tts?.fx ?? ["none"]).map((fx) => (
+              <option key={fx} value={fx}>{FX_LABELS[fx] ?? fx}</option>
+            ))}
+          </select>
+        </Field>
+        <Field label="Download a Piper voice by id (e.g. en_US-amy-medium — see rhasspy/piper-voices)">
+          <div className="flex gap-2">
+            <input className={input} placeholder="en_US-amy-medium" value={customVoice}
+              onChange={(e) => setCustomVoice(e.target.value)}
+              onKeyDown={(e) => { if (e.key === "Enter") void downloadCustomVoice(); }} />
+            <button onClick={() => void downloadCustomVoice()} disabled={busyPack !== null}
+              className="bg-card2 border border-line rounded-lg py-1.5 px-3 text-sm active:scale-95 whitespace-nowrap disabled:opacity-50">
+              {busyPack === "__custom__" ? "Downloading…" : "Download"}
+            </button>
+          </div>
+        </Field>
+        <Field label="Clone any voice (XTTS): name + a 6–30s clean speech clip → selectable as clone:<name>">
+          <div className="flex gap-2 items-center">
+            <input className={input + " max-w-[130px]"} placeholder="arnold" value={cloneName}
+              onChange={(e) => setCloneName(e.target.value)} />
+            <input type="file" accept="audio/*" className="text-xs flex-1 min-w-0"
+              onChange={(e) => setCloneFile(e.target.files?.[0] ?? null)} />
+            <button onClick={() => void uploadClone()} disabled={busyPack !== null || !cloneName.trim() || !cloneFile}
+              className="bg-card2 border border-line rounded-lg py-1.5 px-3 text-sm active:scale-95 whitespace-nowrap disabled:opacity-50">
+              {busyPack === "__clone__" ? "Uploading…" : "Create clone"}
+            </button>
+          </div>
+          <div className="text-[11px] text-mut mt-1">Runs on the GPU eyes service (needs coqui-tts installed there); falls back to Piper if it's down.</div>
+        </Field>
+        {voiceErr && <div className="text-xs text-warn">{voiceErr}</div>}
         <div className="flex items-center gap-2">
           <button
             onClick={async () => {
@@ -141,12 +270,16 @@ export default function ConfigPanel({
           <span className="text-xs text-mut">Plays in your browser. Robot speaker test is on the Control tab.</span>
         </div>
         {settings.tts_engine === "piper" && !(tts?.voices?.length) && (
-          <div className="text-xs text-mut">No Piper voices yet. Get natural ones: <code>python scripts/get_voice.py natural</code> (or <code>female</code>/<code>male</code>/<code>jarvis</code>; <code>--list</code> for all). See docs/VOICES.md.</div>
+          <div className="text-xs text-mut">No Piper voices yet — apply a Persona below (auto-downloads its voice), or download one by id above. See docs/VOICES.md.</div>
         )}
         {tts && <div className="text-xs text-mut">TTS backend: {tts.backend}</div>}
         <Field label={`Auto-dock at battery — ${settings.autodock_pct === 0 ? "off" : settings.autodock_pct + "%"}`}>
           <input type="range" min={0} max={60} step={5} defaultValue={settings.autodock_pct}
             onChange={(e) => onSave({ autodock_pct: parseInt(e.target.value, 10) })} className="w-full accent-accent" />
+        </Field>
+        <Field label={`Resume roaming at battery — ${settings.resume_pct === 0 ? "stay docked" : settings.resume_pct + "%"}`}>
+          <input type="range" min={0} max={100} step={5} defaultValue={settings.resume_pct}
+            onChange={(e) => onSave({ resume_pct: parseInt(e.target.value, 10) })} className="w-full accent-accent" />
         </Field>
         <Field label="Goal for the AI">
           <textarea
@@ -157,6 +290,45 @@ export default function ConfigPanel({
           />
         </Field>
       </section>
+
+      {/* Personas — one-click character bundles (voice + FX + personality + persona text) */}
+      {personas.length > 0 && (
+        <section className="flex flex-col gap-3">
+          <div className="text-[11px] uppercase tracking-wider text-mut">Personas</div>
+          <div className="text-xs text-mut">
+            One click sets the voice, voice effect, personality, and identity together. Everything stays
+            individually adjustable below afterward.
+          </div>
+          <div className="grid grid-cols-1 gap-2">
+            {personas.map((p) => {
+              const active = settings.voice === p.voice && (settings.voice_fx ?? "none") === p.voice_fx
+                && settings.personality === p.personality;
+              return (
+                <div key={p.id} className={`rounded-lg border p-3 flex items-center gap-3 ${active ? "border-accent bg-card2" : "border-line bg-card2"}`}>
+                  <div className="flex-1 min-w-0">
+                    <div className="text-sm font-medium">
+                      {p.label}
+                      {active && <span className="text-accent text-xs ml-2">active</span>}
+                    </div>
+                    <div className="text-xs text-mut">{p.blurb}</div>
+                    <div className="text-[11px] text-mut mt-0.5">
+                      voice: {p.voice}{!p.voice_installed && " (will download, ~25 MB)"} · personality: {p.personality}
+                      {p.suggested_name && ` · try naming it “${p.suggested_name}”`}
+                    </div>
+                  </div>
+                  <button
+                    onClick={() => void applyPack(p)}
+                    disabled={busyPack !== null || active}
+                    className="bg-accent border border-accent rounded-lg py-1.5 px-3 text-sm active:scale-95 disabled:opacity-50 whitespace-nowrap"
+                  >
+                    {busyPack === p.id ? "Applying…" : active ? "Applied" : "Apply"}
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      )}
 
       {/* Persona & identity */}
       <section className="flex flex-col gap-3">
@@ -169,8 +341,16 @@ export default function ConfigPanel({
             <input className={input} defaultValue={settings.owner_name} onBlur={(e) => onSave({ owner_name: e.target.value })} />
           </Field>
         </div>
-        <Field label="Persona">
-          <textarea rows={3} defaultValue={settings.persona} onBlur={(e) => onSave({ persona: e.target.value })} className={input} />
+        <Field label="Personality (how it talks — switchable any time, also by voice: 'be aggro' / 'be jarvis' / 'be nice')">
+          <select className={input} value={settings.personality ?? "friendly"} onChange={(e) => onSave({ personality: e.target.value })}>
+            {(personalities.length ? personalities : ["friendly", "bubbly", "aggro"]).map((p) => (
+              <option key={p} value={p}>{PERSONALITY_LABELS[p] ?? p}</option>
+            ))}
+          </select>
+        </Field>
+        <Field label="Persona (who it is — the base identity under the personality)">
+          {/* key remounts the uncontrolled textarea when a persona pack rewrites the text */}
+          <textarea key={settings.persona} rows={3} defaultValue={settings.persona} onBlur={(e) => onSave({ persona: e.target.value })} className={input} />
         </Field>
         <label className="flex items-center gap-2 text-sm">
           <input type="checkbox" checked={settings.require_name} onChange={(e) => onSave({ require_name: e.target.checked })} />

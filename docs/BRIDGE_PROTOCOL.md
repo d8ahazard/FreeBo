@@ -99,6 +99,10 @@ uses (`/api/state`, `/api/control`, `/api/estop`, `/api/tick`, `/api/snapshot.jp
 `eyes_on`, `eyes_off`, `night_on`, `night_off`, `avoid_on`, `avoid_off`, `fall_on`, `fall_off`,
 `patrol_on`, `patrol_off`, and eye animations `eyes_<anim>` (e.g. `eyes_happy`) — see below.
 
+Air 2 native link specifics: `dock` == `dock_release` == `go_home` (dock + RELEASE controller ownership so
+the robot's onboard return-to-charger runs — a plain dock under our keepalive never completes); `undock` is a
+ticketed short forward pulse (~0.6 s, self-zeroing at the sidecar). See docs/NATIVE_AIR2.md.
+
 ## Eye animations (bonus feature + discovery)
 
 The upstream bridge only had eyes on/off (`display/enable`). Autobot adds **eye animation** control:

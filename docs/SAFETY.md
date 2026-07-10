@@ -11,7 +11,9 @@ Every robot-affecting action passes through `safety.py` before the `RobotLink`. 
    the user's setting.
 2. **Duration cap** — timed moves are capped (default 1.5s) so a single command can't run away.
 3. **Rate limit** — at most N motion actions per tick; extra calls are dropped with a logged reason.
-4. **Talk gate** — `say` is dropped unless `config.talk_enabled` is true (UI toggle, default OFF).
+4. **Talk gate** — `say` is dropped unless `config.talk_enabled` is true (UI toggle, default OFF). This
+   covers ALL speech paths, including the personality "barks" (deterministic bump/stuck one-liners, which
+   are additionally rate-limited by `personality.Barker`).
 5. **Autonomy gate** — in `manual`, AI motion is dropped; only the UI's manual controls drive.
 6. **Fail safe** — any exception in perceive/think/act results in a stop, not continued motion.
 
@@ -84,10 +86,16 @@ it no longer wanders/backs into things every tick. Manual control bypasses scope
 ## Spoken commands may change user settings (owner-gated)
 
 By design the AI cannot change user-only settings. The exception is **spoken owner commands**: voice can
-switch mode, start/stop roaming (autonomy), dock, go dark (sleep), and quiet talk. STOP / QUIET / SLEEP /
-SPEAK_UP / BACK_UP are always honored; mode/roam/home/come-here are gated to the owner (via `identity`) when
-owner-only obedience is on. The mechanical floor is unchanged: `max_speed`, the deadman, estop, the talk
-toggle default, and the scope clamp still bound everything the AI can do.
+switch mode, start/stop roaming (autonomy), dock, go dark (sleep), quiet talk, and switch the personality
+preset ("be aggro"/"be bubbly"/"be nice"). STOP / QUIET / SLEEP / SPEAK_UP / BACK_UP are always honored;
+mode/roam/home/come-here/personality are gated to the owner (via `identity`) when owner-only obedience is
+on. The mechanical floor is unchanged: `max_speed`, the deadman, estop, the talk toggle default, and the
+scope clamp still bound everything the AI can do.
+
+**Charge breakout** (`agent._break_from_dock`): a user command may pull the robot off the charger, but only
+when the battery is above `max(autodock_pct + 10, 25)`%% (`AUTOBOT_MIN_UNDOCK_PCT` overrides) — below that
+the command is refused and the robot stays docked. The undock itself is the ordinary ticketed link action:
+a master STOP/latch still refuses it, and everything after it hits the normal floor.
 
 ## Closed-loop motion confirmation (`confirm_motion`)
 

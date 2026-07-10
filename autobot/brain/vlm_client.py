@@ -87,13 +87,28 @@ class VlmClient:
             raise VlmError(f"{type(e).__name__}: {e}") from e
 
     async def perceive(self, *, frames_b64: Optional[list[str]] = None, robot_name: str = "FreeBo",
-                       persona: str = "") -> dict:
+                       persona: str = "", focus: str = "") -> dict:
         """Hybrid-brain perception: a concise, navigation+companion oriented description of the scene that
-        the tool-calling cortex reads as its eyes. Returns {ok, text}. The VLM does NOT decide a move here."""
-        payload = {"frames_b64": frames_b64 or [], "robot_name": robot_name, "persona": persona}
+        the tool-calling cortex reads as its eyes. Returns {ok, text, clearance} — the PATHS/NEAREST lines
+        (and the structured `clearance`) are depth-measured by the service when its depth model is up. The
+        VLM does NOT decide a move here. `focus` is an optional cortex-set hint ('look for the cat')."""
+        payload = {"frames_b64": frames_b64 or [], "robot_name": robot_name, "persona": persona,
+                   "focus": focus}
         try:
             async with httpx.AsyncClient(timeout=self.timeout) as c:
                 r = await c.post(self.base_url + "/vlm/perceive", json=payload)
+                r.raise_for_status()
+                return r.json()
+        except Exception as e:  # noqa: BLE001
+            raise VlmError(f"{type(e).__name__}: {e}") from e
+
+    async def clearance(self, *, frames_b64: Optional[list[str]] = None, timeout: float = 4.0) -> dict:
+        """Depth-only drivability for the CURRENT frame: {ok, left, center, right, nearest_m, close_ahead,
+        stats, ms} with each direction one of open|partial|blocked. ~30ms of GPU work — fast enough to call
+        right before every navigation decision, so motion never rides on a seconds-old caption."""
+        try:
+            async with httpx.AsyncClient(timeout=timeout) as c:
+                r = await c.post(self.base_url + "/vlm/clearance", json={"frames_b64": frames_b64 or []})
                 r.raise_for_status()
                 return r.json()
         except Exception as e:  # noqa: BLE001

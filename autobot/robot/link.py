@@ -60,6 +60,11 @@ class RobotLink(abc.ABC):
         return FrameSample(jpeg=jpeg, seq=None, wall_ts=time.monotonic(), age=0.0,
                            valid=jpeg is not None, error=err)
 
+    async def restart_video(self) -> dict[str, Any]:
+        """Best-effort bounce of the video pipeline after a detected frame-seq stall (the brain's watchdog).
+        Never affects control/motion. Links without a restartable media path report unsupported."""
+        return {"ok": False, "error": "restart_video not supported on this link"}
+
     # --- control ---
     @abc.abstractmethod
     async def drive(self, ly: float, rx: float, *, generation: int | None = None,

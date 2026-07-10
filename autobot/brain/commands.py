@@ -13,6 +13,7 @@ before plain "stop" -> STOP).
   EXPLORE   — go explore / wander / look around          (owner-gated)
   HOME      — go home / dock / go charge                  (owner-gated)
   COME      — come here / come to me / follow me           (owner-gated)
+  PERSONA_AGGRO/BUBBLY/FRIENDLY — "be aggro"/"be bubbly"/"be nice" personality switch (owner-gated)
 """
 from __future__ import annotations
 
@@ -20,6 +21,14 @@ import re
 
 # (name, always_honored, [phrase regexes]). Checked in order; first match wins.
 _INTENTS: list[tuple[str, bool, list[str]]] = [
+    # Personality switches come FIRST: "be quiet"-adjacent phrasings like "be nice" must not fall through
+    # to fuzzier intents, and these words don't collide with ambient chatter much.
+    ("PERSONA_AGGRO",    False, [r"\bbe\s+aggro\b", r"\baggro\s+mode\b", r"\bbe\s+(grumpy|salty|feisty)\b",
+                                 r"\bgo\s+aggro\b"]),
+    ("PERSONA_BUBBLY",   False, [r"\bbe\s+bubbly\b", r"\bbubbly\s+mode\b", r"\bbe\s+(peppy|perky|cheerful)\b",
+                                 r"\bgo\s+bubbly\b"]),
+    ("PERSONA_FRIENDLY", False, [r"\bbe\s+(nice|friendly|normal|yourself)\b", r"\bfriendly\s+mode\b",
+                                 r"\bcalm\s+down\b", r"\bbe\s+cool\b"]),
     ("QUIET",    True,  [r"shut\s*up", r"be\s*quiet", r"\bquiet\b", r"\bhush\b",
                          r"stop\s*(talking|speaking|chatting)", r"that'?s\s*enough", r"\benough\b"]),
     ("SPEAK_UP", True,  [r"can'?t\s*hear\s*you", r"cannot\s*hear\s*you", r"speak\s*up", r"\blouder\b",
@@ -56,3 +65,18 @@ def match(text: str) -> str | None:
         if any(p.search(t) for p in pats):
             return name
     return None
+
+
+def match_spoken(text: str, robot_name: str = "") -> str | None:
+    """Intent matching for OVERHEARD (mic, non-addressed) speech. Ambient household talk is full of the
+    keywords above ("stay right there!" at the cat, "come on", "that's enough") and a false STOP is a master
+    inhibit — so an overheard utterance only counts as a robot command when it plausibly addresses the robot:
+    it contains the robot's name, or it is a short imperative (<= 4 words, how people actually command a
+    robot: "stop", "freeze", "go charge"). Typed/dashboard input should keep using `match()` (always trusted)."""
+    t = (text or "").lower().strip()
+    if not t:
+        return None
+    name = (robot_name or "").lower().strip()
+    if not ((name and name in t) or len(t.split()) <= 4):
+        return None
+    return match(t)

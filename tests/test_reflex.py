@@ -31,7 +31,7 @@ def test_visual_reflex_fires_via_worker():
         got["stages"] = stages
         done.set()
 
-    rf = VisualReflex(on_loom=on_loom, threshold=0.1)
+    rf = VisualReflex(on_loom=on_loom, threshold=0.1, confirm_frames=1, cooldown_s=0.0)
     rf._det.update_gray = lambda g: 0.5          # force a looming detection in the worker
     rf.attach(hub)
     try:
@@ -84,3 +84,57 @@ def test_looming_still_when_no_motion():
     g = np.zeros((120, 160), dtype=np.uint8)
     assert d.update_gray(g) == 0.0     # first frame: no previous
     assert d.update_gray(g) == 0.0     # identical view: no expansion -> not looming
+
+
+# --- debounce (the June 28 wedge: single-frame spikes / rapid refires must not spam stops) ---
+
+def _wait_until(pred, timeout=2.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if pred():
+            return True
+        time.sleep(0.01)
+    return False
+
+
+def _run_debounced(scores, *, confirm_frames, cooldown_s):
+    """Feed the worker a deterministic per-frame score sequence; return the number of fires."""
+    hub = MediaHub()
+    fires = []
+    processed = []
+    it = iter(scores)
+
+    def update(_g):
+        s = next(it)
+        processed.append(s)
+        return s
+
+    rf = VisualReflex(on_loom=lambda st: fires.append(st["score"]),
+                      threshold=0.1, confirm_frames=confirm_frames, cooldown_s=cooldown_s)
+    rf._det.update_gray = update
+    rf.attach(hub)
+    try:
+        for i in range(len(scores)):
+            hub.publish_video(_frame())
+            assert _wait_until(lambda: len(processed) > i), "worker did not process the frame"
+    finally:
+        rf.stop()
+    return fires
+
+
+def test_loom_single_frame_spike_does_not_fire():
+    # One frame over threshold then quiet: confirmation requires 2 consecutive -> no stop.
+    fires = _run_debounced([0.5, 0.0, 0.0], confirm_frames=2, cooldown_s=0.0)
+    assert fires == []
+
+
+def test_loom_sustained_fires_once_then_cooldown_blocks_refire():
+    # Sustained loom fires exactly once; the burst that follows is inside the cooldown -> suppressed.
+    fires = _run_debounced([0.5, 0.5, 0.5, 0.5, 0.5], confirm_frames=2, cooldown_s=60.0)
+    assert len(fires) == 1
+
+
+def test_loom_streak_resets_on_quiet_frame():
+    # over, quiet, over -> the streak reset means confirm_frames=2 is never reached.
+    fires = _run_debounced([0.5, 0.0, 0.5, 0.0, 0.5], confirm_frames=2, cooldown_s=0.0)
+    assert fires == []

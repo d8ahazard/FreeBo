@@ -25,7 +25,7 @@ from typing import Awaitable, Callable, Optional
 
 from ..config import Settings
 from ..robot.link import RobotLink
-from . import commands, motion_model, navigator, visual_motion
+from . import commands, motion_model, navigator, personality, visual_motion
 from .action_executor import ActionExecutor, State, back_up_sequence
 from .behavior import BehaviorController
 from .curiosity import Curiosity
@@ -52,6 +52,11 @@ MAX_TOOL_ROUNDS = 3      # model<->tool rounds allowed within a single reason cy
 HEARD_TTL = 15.0         # ignore heard speech older than this (s)
 CAPTION_PERIOD = float(os.environ.get("AUTOBOT_CAPTION_SECONDS", "2.0"))  # background scene perception cadence (s)
 PERCEIVE_PERIOD = 1.0    # how often the perceiver refreshes telemetry + frame (s)
+# Video-stall watchdog: if the frame sequence hasn't changed for this long while awake with video wanted,
+# ask the link to bounce its media path (RTC rejoin). Backstop for the receiver's own rejoin logic — this is
+# what turns the "intermittent RTC stall, recovered by restart" defect into an automatic recovery. 0 disables.
+VIDEO_STALL_RESTART_S = float(os.environ.get("AUTOBOT_VIDEO_STALL_RESTART_S", "20"))
+VIDEO_BOUNCE_COOLDOWN_S = 30.0   # min seconds between bounce attempts (don't thrash a slow rejoin)
 EYE_COOLDOWN = 1.2       # min seconds between reflex eye changes (anti-spam)
 # Non-LLM safety reflex: if the IR/ToF sensor reports an obstacle closer than this (cm), stop immediately
 # (between cortex decisions) and arm a "turn" hint for the next decision. 0 disables. See docs/AI_BRAIN.md.
@@ -60,6 +65,13 @@ REFLEX_PERIOD = 0.4      # how often the reflex checks the latest cached telemet
 # Hybrid roam: run the deterministic navigator for motion on most ticks; let the cortex (LLM) take every Nth
 # roam tick for cognition/narration/memory. Keeps wandering fast+robust without starving higher reasoning.
 CORTEX_EVERY = 4
+# Look-before-leap: a forward step needs a scene description younger than this (s). Staler than that (VLM
+# slow/down, BADFRAME streak) the navigator only rotates — turning is how it re-acquires vision. Sized to
+# sit ABOVE the eyes' real end-to-end cadence (measured /vlm/perceive p95 ~13s on the deployment box) —
+# tighter than the eyes can deliver would refuse forward forever and the robot would just spin.
+NAV_FRESH_CAPTION_S = float(os.environ.get("AUTOBOT_NAV_FRESH_CAPTION_S", "15"))
+# Cortex-set vision focus ("look for the cat") expires after this unless refreshed.
+VISION_FOCUS_TTL_S = 240.0
 
 # Event priorities (lower = handled first). Commands + speech + manual preempt autonomous wandering.
 _PRIORITY = {"command": 0, "speech": 0, "manual": 0, "state": 1, "touch": 1, "idle": 2}
@@ -168,9 +180,35 @@ class AgentBrain:
         self._nav_cycle = 0
         self._nav_last_dir = "right"
         self._nav_backed_up = False
+        # Re-look latch: set when a move confirms stuck/blocked. Forward is refused until a caption CAPTURED
+        # AFTER this moment exists — a wall hit forces back-up -> turn -> fresh look, not another blind push.
+        self._relook_after_ts = 0.0
+        # Cortex-steered vision focus: forwarded to the VLM eyes with each perceive ("look for the cat").
+        self._vision_focus = ""
+        self._vision_focus_until = 0.0
+        # Last depth-measured clearance (navigator.Clearance) + when it was measured. Fetched fresh right
+        # before each navigation decision; cached so think-while-rolling can reuse a recent measurement.
+        self._depth_clear: navigator.Clearance | None = None
+        self._depth_clear_ts = 0.0
         self._proprio_jpeg: bytes | None = None   # last frame, for the camera-based "am I moving" proprioception
+        # Honest video freshness (fixes the frozen-feed defect from the R4.0 live session): `frame_ts` only
+        # advances when the frame SEQUENCE changes — a stalled RTC track re-serving the same cached JPEG must
+        # read as stale video (which blocks motion), never as fresh. Seq resets (receiver rejoin) also count
+        # as change. `_frame_seq_change_ts` feeds the stall watchdog that bounces the media path.
+        self._last_frame_seq: int | None = None
+        self._frame_seq_change_ts: float = 0.0
+        self._video_bounce_ts: float = 0.0
+        # Dock mode: control was RELEASED to the robot's onboard return-to-charger (go_home / autodock / voice
+        # HOME). AI motion is blocked so the brain can't re-grab control mid-docking and abort it; cleared by
+        # the recharge-resume manager or a manual takeover. In-memory only (a restart re-triggers autodock).
+        self.dock_mode = False
+        self.dock_mode_since = 0.0   # monotonic; lets the autodock manager spot a wedged/abandoned dock park
         self._loop: asyncio.AbstractEventLoop | None = None
         self._last_spoken = ""       # last line we said aloud (for the SPEAK_UP "say that again" command)
+        # Personality event barks (bump/stuck/undock/low_battery): deterministic one-liners spoken without an
+        # LLM round-trip, rate-limited so a wall-grinding session doesn't chain-swear. Same _speak path as
+        # everything else -> talk toggle + quiet gating still apply.
+        self._barker = personality.Barker()
         # Per-phase latency metrics (perceive/provider/tool/reason/...). See docs/MATURITY.md §2.
         self.metrics = Metrics()
         # Single authoritative motion path: every AI drive goes through the ActionExecutor, which authorizes
@@ -180,6 +218,11 @@ class AgentBrain:
         self.executor = ActionExecutor(link, self.safety, emit=emit, metrics=self.metrics)
         self.ctx.executor = self.executor
         self.ctx.emergency_stop = self.emergency_stop   # the STOP tool routes through the unified stop path
+        self.ctx.enter_dock_mode = self.enter_dock_mode  # the dock tool parks AI motion for onboard docking
+        self.ctx.exit_dock_mode = self.exit_dock_mode
+        # `undock` tool -> command-driven charger breakout (refuses when battery is low; see _break_from_dock)
+        self.ctx.break_from_dock = lambda reason: self._break_from_dock(self.settings.snapshot(), reason)
+        self.ctx.set_vision_focus = self.set_vision_focus  # cortex steers what the VLM eyes look for
         # Unified speech/playback path (sanitize + AudioState text + playback id + idempotent canceller),
         # shared by reflex speech (_speak) and the cortex `say` tool (CoreSkill._say). See speech.py.
         from .speech import SpeechService
@@ -220,12 +263,27 @@ class AgentBrain:
         frames = [base64.b64encode(obs.jpeg).decode()]
         try:
             with self.metrics.timer("vlm_perceive"):
-                res = await client.perceive(frames_b64=frames, robot_name=s.robot_name, persona=s.persona)
+                res = await client.perceive(frames_b64=frames, robot_name=s.robot_name, persona=s.persona,
+                                            focus=self.vision_focus())
             await self._record_vlm_health(True)
             return (res.get("text") or "").strip()
         except VlmError:
             await self._record_vlm_health(False)
             return ""
+
+    # --- cortex-steered vision focus ---
+    def vision_focus(self) -> str:
+        """The active focus hint for the eyes, or '' when unset/expired."""
+        if self._vision_focus and time.time() < self._vision_focus_until:
+            return self._vision_focus
+        return ""
+
+    def set_vision_focus(self, text: str, ttl_s: float = VISION_FOCUS_TTL_S) -> None:
+        """Point the eyes at something ('the cat', 'a doorway'). Bounded + TTL'd so a stale goal can't steer
+        perception forever. Empty text clears it."""
+        text = (text or "").strip()[:120]
+        self._vision_focus = text
+        self._vision_focus_until = (time.time() + max(10.0, ttl_s)) if text else 0.0
 
     # --- hybrid 'eyes' health + fail-soft fallback (docs/MATURITY.md §1) ---
     async def _record_vlm_health(self, ok: bool) -> None:
@@ -319,7 +377,8 @@ class AgentBrain:
             if audio_state.is_speaking():
                 return   # echo gate: don't react to our own TTS bleeding into the mic
             if not self.safety.check_listen(self.settings.snapshot()).effective_enabled:
-                if commands.match(text) == "STOP" and self._loop is not None:
+                if commands.match_spoken(text, self.settings.snapshot().robot_name) == "STOP" \
+                        and self._loop is not None:
                     with contextlib.suppress(Exception):
                         asyncio.run_coroutine_threadsafe(
                             self.emergency_stop("voice STOP", cancel_tts=True, master=True), self._loop)
@@ -330,7 +389,10 @@ class AgentBrain:
         self.buffer.transcripts.append({"text": text, "speaker": speaker, "ts": time.time()})
         # Always-respected voice commands: a fast keyword match that preempts normal reasoning. Owner-gated
         # ones need the owner (or a dashboard/addressed message) when owner-only obedience is on.
-        intent = commands.match(text)
+        # Overheard mic speech uses the stricter matcher (name or short imperative) so ambient household
+        # talk ("stay right there!" at the cat) can't trip a master STOP; typed input stays fully trusted.
+        intent = (commands.match(text) if addressed
+                  else commands.match_spoken(text, self.settings.snapshot().robot_name))
         if intent:
             s = self.settings.snapshot()
             allowed = (intent in commands.ALWAYS) or addressed or self.identity.authority_active(s)
@@ -416,6 +478,7 @@ class AgentBrain:
         except Exception:  # noqa: BLE001
             pass
         await self._express("surprised")
+        await self._bark("bump", s)   # personality reaction to the near-hit (rate-limited + talk-gated)
         await self.emit({"type": "thought",
                          "text": f"(visual reflex: looming {stages.get('score', 0):.3f} — stopping)",
                          "ts": time.time()})
@@ -499,18 +562,30 @@ class AgentBrain:
                     self.buffer.telemetry = obs.telemetry
                     self.last_observation = obs
                     if obs.has_image:
-                        self.buffer.frame_ts = obs.ts
-                        # Proprioception substitute: how much the view changed since the last frame -> a cheap
-                        # "am I moving?" cue (the Air 2 has no IMU/odometry). Advisory; surfaced in telemetry.
-                        if getattr(obs, "jpeg", None):
-                            prev = self._proprio_jpeg
-                            self._proprio_jpeg = obs.jpeg
-                            if prev is not None:
-                                diff = visual_motion.frame_diff(prev, obs.jpeg)
-                                if diff is not None:
-                                    m = motion_model.for_variant(getattr(s, "robot_variant", "AIR2"))
-                                    obs.telemetry["self_motion"] = round(diff, 4)
-                                    obs.telemetry["moving"] = bool(diff >= m.move_diff)
+                        # Seq-aware freshness: only a frame whose sequence CHANGED refreshes `frame_ts`.
+                        # (`!=` not `>`: a receiver rejoin resets seq to 0 and must still count as new.)
+                        # Links that can't prove freshness (seq None) keep the old always-fresh behavior.
+                        seq = getattr(obs.frame, "seq", None) if obs.frame is not None else None
+                        if seq is None or seq != self._last_frame_seq:
+                            self.buffer.frame_ts = obs.ts
+                            self._frame_seq_change_ts = time.monotonic()
+                            if seq is not None:
+                                self._last_frame_seq = seq
+                            # Proprioception substitute: how much the view changed since the last frame -> a
+                            # cheap "am I moving?" cue (the Air 2 has no IMU/odometry). Advisory; surfaced in
+                            # telemetry. Only computed on genuinely NEW frames (a re-served cached frame would
+                            # read diff=0 -> a false "not moving").
+                            if getattr(obs, "jpeg", None):
+                                prev = self._proprio_jpeg
+                                self._proprio_jpeg = obs.jpeg
+                                if prev is not None:
+                                    diff = visual_motion.frame_diff(prev, obs.jpeg)
+                                    if diff is not None:
+                                        m = motion_model.for_variant(getattr(s, "robot_variant", "AIR2"))
+                                        obs.telemetry["self_motion"] = round(diff, 4)
+                                        obs.telemetry["moving"] = bool(diff >= m.move_diff)
+                        else:
+                            await self._maybe_bounce_video(s)
                     t = obs.telemetry
                     state = (bool(t.get("connected")), bool(t.get("awake", True)),
                              bool(t.get("resting")), int(t.get("charge", 0) or 0))
@@ -528,6 +603,29 @@ class AgentBrain:
             except Exception:  # noqa: BLE001
                 pass
             await asyncio.sleep(PERCEIVE_PERIOD)
+
+    async def _maybe_bounce_video(self, s: Settings) -> None:
+        """Stall watchdog: the frame seq has NOT advanced this perceive. If it's been frozen past the restart
+        budget, bounce the link's media path (bounded by a cooldown). Never touches motion — a frozen feed
+        already blocks motion via the honest `frame_ts` (stale video)."""
+        if VIDEO_STALL_RESTART_S <= 0 or not self._frame_seq_change_ts:
+            return
+        now = time.monotonic()
+        stalled = now - self._frame_seq_change_ts
+        if stalled < VIDEO_STALL_RESTART_S or (now - self._video_bounce_ts) < VIDEO_BOUNCE_COOLDOWN_S:
+            return
+        self._video_bounce_ts = now
+        with contextlib.suppress(Exception):
+            from .. import observability as _obs
+            _obs.emit(_obs.CAT_SYSTEM, "video_stall_restart", "perceiver", outcome="dispatched",
+                      detail={"stalled_s": round(stalled, 1), "last_seq": self._last_frame_seq})
+        res = None
+        with contextlib.suppress(Exception):
+            res = await self.link.restart_video()
+        await self.emit({"type": "thought",
+                         "text": f"(video feed frozen {stalled:.0f}s — restarting the stream: "
+                                 f"{'ok' if isinstance(res, dict) and res.get('ok') else 'unsupported/failed'})",
+                         "ts": time.time()})
 
     async def _captioner_loop(self):
         """Continuously caption the newest frame (hybrid vision) so decisions read a ready description instead
@@ -584,7 +682,21 @@ class AgentBrain:
                 _obs.emit(_obs.CAT_VISION, "failed", model_label, correlation_id=corr, outcome="failed",
                           latency_ms=lat, reason="empty result")
             return ""
-        if self.buffer.frame_ts > frame_ts:    # a newer frame superseded this request before we stored it
+        cap, badframe = navigator.strip_badframe(cap)
+        if badframe or not cap:
+            # The eyes flagged a garbled/blank frame. NEVER overwrite the last good caption with it — the
+            # caption just goes stale (which correctly blocks blind forward motion) until a clean frame lands.
+            # (A hedging VLM that says BADFRAME but then describes a real scene keeps the description.)
+            with contextlib.suppress(Exception):
+                _obs.emit(_obs.CAT_VISION, "bad_frame_reported", model_label, correlation_id=corr,
+                          outcome="discarded", latency_ms=lat)
+            return ""
+        # Staleness: only discard if the captioned frame is genuinely ANCIENT by completion. The bound must
+        # sit well above the eyes' real latency — measured p95 for /vlm/perceive is ~13s on this box, and an
+        # 8s bound was again discarding most captions (blind navigator, no '(sees)' thoughts). A slow answer
+        # about a 10s-old scene is still the best available information; the freshness DECISIONS (forward
+        # refusal, STALE tag to the cortex) are made by the consumers against caption_ts, not by discarding.
+        if (time.time() - frame_ts) > max(10.0 * CAPTION_PERIOD, 20.0):
             with contextlib.suppress(Exception):
                 _obs.emit(_obs.CAT_VISION, "stale_result_discarded", model_label, correlation_id=corr,
                           outcome="discarded", latency_ms=lat)
@@ -592,7 +704,7 @@ class AgentBrain:
         with contextlib.suppress(Exception):
             _obs.emit(_obs.CAT_VISION, "completed", model_label, correlation_id=corr, outcome="ok",
                       latency_ms=lat, detail={"result_class": "caption", "chars": len(cap)})
-        await self._set_caption(cap)
+        await self._set_caption(cap, frame_ts=frame_ts)
         return cap
 
     def _current_pose(self) -> dict | None:
@@ -619,10 +731,13 @@ class AgentBrain:
         except Exception:  # noqa: BLE001
             pass
 
-    async def _set_caption(self, cap: str) -> None:
-        """Store a fresh scene description and update the curiosity (novelty/boredom) signal from it."""
+    async def _set_caption(self, cap: str, frame_ts: float | None = None) -> None:
+        """Store a fresh scene description and update the curiosity (novelty/boredom) signal from it.
+        `caption_ts` records when the captioned FRAME was captured (not when the slow VLM finished), so
+        every freshness decision — forward refusal, the re-look latch, the STALE tag to the cortex —
+        measures the honest age of the SCENE the robot believes it is seeing."""
         self.buffer.caption = cap
-        self.buffer.caption_ts = time.time()
+        self.buffer.caption_ts = frame_ts if frame_ts else time.time()
         try:
             self.curiosity.note_scene(cap)
         except Exception:  # noqa: BLE001
@@ -747,6 +862,11 @@ class AgentBrain:
             f"PERSONA:\n{s.persona}",
             f"YOUR GOAL:\n{s.goal}",
         ]
+        # Personality preset = HOW it talks, layered on the persona (WHO it is). Rebuilt every tick, so
+        # switching presets ("be aggro") takes effect on the very next thought.
+        style = personality.get(getattr(s, "personality", "")).style
+        if style:
+            sections.append(style)
         ident = self.identity.summary_for_prompt(s)
         if ident:
             sections.append("WHO YOU'RE WITH:\n" + ident)
@@ -787,8 +907,11 @@ class AgentBrain:
             "did it, and greet/respond.\n"
             "- BUILD UNDERSTANDING: use `save_place` to map distinct spots and `remember` notable things (and "
             "WHERE you saw them) so you can find them and describe the space later.\n"
-            "- POWER: if your status shows you are charging/docked/resting, do NOT try to drive — stay put, "
-            "keep your eyes sleepy, and just observe or chat until you're free again. If battery is low, `dock`.")
+            "- POWER: if your status shows you are charging/docked/resting, don't wander off on your own — "
+            "stay put, keep your eyes sleepy, and observe or chat. BUT if someone ASKS you to do something "
+            "that needs moving (explore, come here, find something), call `undock` FIRST and then go do it; "
+            "the system will refuse the undock if your battery is genuinely too low — in that case tell them "
+            "you need to charge a bit longer. If battery is low and you're off the dock, `dock`.")
         sections.append(
             "SAFETY (also enforced by the system):\n"
             "- Speed is clamped to the user's limit. You cannot change the user's settings or capability "
@@ -827,7 +950,13 @@ class AgentBrain:
 
     def _tool_exclusions(self, s: Settings, resting: bool) -> set[str]:
         if not self._motion_allowed(s, resting):
-            return set(self._MOTION_TOOLS)
+            excl = set(self._MOTION_TOOLS)
+            # Parked on the charger but otherwise free to move and battery is healthy: keep `undock`
+            # available so the cortex can COMPLY with "go do X" by leaving the dock first. Without this the
+            # docked robot had NO physical way to obey a command (all motion tools were stripped).
+            if resting and self._motion_allowed(s, resting=False) and not self._battery_low_for_undock(s):
+                excl.discard("undock")
+            return excl
         if s.mode == "conversational":
             # may rotate in place but not roam — drop dock/undock (those drive across the room)
             return {"dock", "undock"}
@@ -879,7 +1008,12 @@ class AgentBrain:
         if not addressed and s.require_name and (s.robot_name or "").lower() not in text.lower():
             return None
         who = heard.get("speaker", "someone")
-        return f'You just heard {who} say: "{text}". Respond if appropriate.'
+        if addressed:
+            return f'You just heard {who} say: "{text}". Respond if appropriate.'
+        # Overheard mic speech: make its uncertain provenance explicit so the cortex doesn't treat ambient
+        # household chatter (people talking to each other / a pet) as orders directed at the robot.
+        return (f'You OVERHEARD {who} say: "{text}". It may not be addressed to you — only treat it as a '
+                f'command if it clearly is (e.g. it uses your name); otherwise just react naturally or ignore it.')
 
     # --- closed-loop motion reaction (evidence now comes inline from the ActionExecutor) ---
     async def _drive_via_executor(self, s: Settings, ly: float, rx: float, duration: float,
@@ -890,6 +1024,11 @@ class AgentBrain:
         act = await self.executor.run_drive(ly, rx, duration, settings=s, source=source, parent_id=parent_id)
         self._motion_state = act.result
         self._motion_reaction = act.result if act.result in ("stuck", "blocked") else None
+        if self._motion_reaction:
+            # Arm the re-look latch: no forward step until the eyes deliver a caption CAPTURED after this hit.
+            self._relook_after_ts = time.time()
+            # Personality reaction to the hit ("oh for fuck's sake, a wall" on aggro) — rate-limited + gated.
+            await self._bark("stuck" if act.result == "stuck" else "bump", s)
         try:
             self.curiosity.note_action(action_label or self._coarse_dir(ly, rx))
         except Exception:  # noqa: BLE001
@@ -1275,14 +1414,28 @@ class AgentBrain:
             # so the robot reliably drives toward open space / backs off obstacles instead of waiting on the
             # cortex to format a move. The cortex still owns conversation/goals (any heard/directive trigger)
             # and takes every CORTEX_EVERY-th roam tick for cognition + narration + memory.
+            # Navigator handles the routine roaming intents; pursue/return/greet stay with the cortex (they
+            # need goal reasoning/speech). Gate on the INTENT, not on a raw `s.directive` check — a stale
+            # persisted directive while mode=explore was silently disabling the navigator entirely (every
+            # tick went to the cortex, which drives blind: the July 9 wall-grinding).
             roam_motion = (hybrid_enabled(s) and trigger in ("idle", "state") and beh.scope == "roam"
-                           and s.allow_motion and not resting and not self._heard_line(s)
-                           and not (s.directive or "").strip())
+                           and beh.intent in ("explore_active", "patrol")
+                           and s.allow_motion and not resting and not self._heard_line(s))
             if roam_motion:
                 self._nav_cycle += 1
                 if self._nav_cycle % CORTEX_EVERY != 0:
                     self._reason_guard(token, s)   # boundary: before the deterministic roam move
                     return await self._navigate_roam(trigger, s, obs)
+
+            # Cortex roam tick: if the floor ahead is CLEARLY open and the last step confirmed progress,
+            # start one forward step now and think while rolling (joined below, before any tool runs).
+            overlap_drive: asyncio.Task | None = None
+            if roam_motion:
+                overlap_drive = self._maybe_overlap_forward(s)
+                if overlap_drive is not None:
+                    await self.emit({"type": "thought",
+                                     "text": "(nav: open floor ahead — rolling forward while I think)",
+                                     "ts": time.time()})
 
             provider = OpenAICompatibleClient(s.ai_base_url, s.ai_api_key, s.ai_model)
             tools = self.registry.schemas(eye_anims, exclude=self._tool_exclusions(s, resting))
@@ -1306,6 +1459,15 @@ class AgentBrain:
                     with self.metrics.timer("provider"):
                         result = await provider.chat(messages, tools=tools)
                     self._reason_guard(token, s)   # boundary: after the provider await (STOP may have landed)
+                    if overlap_drive is not None:
+                        # Join the overlapped forward step BEFORE any tool executes, so its evidence verdict
+                        # is folded in and two motion paths can never interleave.
+                        dres = await overlap_drive
+                        overlap_drive = None
+                        actions.append({"name": "drive", "args": {"action": "forward", "overlapped": True},
+                                        "result": dres})
+                        await self.emit({"type": "tool_result", "name": "drive", "result": dres,
+                                         "ts": time.time()})
                     # Recover tool calls from prose if the model didn't emit structured ones (small local
                     # models often do), and speak a plain-chat reply when answering speech.
                     tool_calls = result.tool_calls
@@ -1394,18 +1556,58 @@ class AgentBrain:
                 await self._set_status("error", str(e))
                 await self._safe_stop()
                 return {"ok": False, "error": str(e)}
+            finally:
+                if overlap_drive is not None:
+                    # Never orphan the overlapped step (provider error / stop unwound the cycle): _safe_stop
+                    # already preempts the executor, so this join is quick — it just folds in the outcome.
+                    with contextlib.suppress(Exception):
+                        await overlap_drive
 
             return {"ok": True, "actions": actions, "observation": obs.text_summary()}
 
+    async def _depth_clearance(self, obs: Observation, s: Settings) -> navigator.Clearance | None:
+        """Measured drivability for the CURRENT frame — the eyes service's monocular-depth clearance, fetched
+        right before a motion decision (~30ms of GPU). This is the trusted geometry source: unlike a caption
+        it can't hallucinate a blocked path, and it's always about *now*, not a seconds-old scene. None when
+        unavailable (service down / no depth model / no frame) — callers fall back to caption parsing."""
+        if not (obs is not None and obs.jpeg) or not self._vlm_perception_active(s):
+            return None
+        try:
+            res = await VlmClient().clearance(frames_b64=[base64.b64encode(obs.jpeg).decode()])
+            if not res.get("ok"):
+                return None
+            clear = navigator.from_depth(res)
+        except (VlmError, KeyError, TypeError, ValueError):
+            return None
+        self._depth_clear, self._depth_clear_ts = clear, time.time()
+        return clear
+
     # --- midbrain navigator (deterministic roam motion; no LLM round) ---
     async def _navigate_roam(self, trigger: str, s: Settings, obs: Observation) -> dict:
-        """Pick + execute one wandering move from the VLM clearance + CPU reflexes, with no cortex call. CPU
-        reflexes (looming / confirmed-blocked) override the caption so we back off / turn instead of crashing."""
+        """Pick + execute one wandering move from measured depth clearance (preferred) or the VLM caption,
+        plus CPU reflexes — no cortex call. CPU reflexes (looming / confirmed-blocked) override vision so we
+        back off / turn instead of crashing."""
         looming = self._reflex_blocked
         blocked = self._stuck_forward("forward") or looming
-        clear = navigator.parse_clearance(obs.caption or self.buffer.caption)
+        cap = obs.caption or self.buffer.caption
+        clear = await self._depth_clearance(obs, s)
+        if clear is not None:
+            # Depth is measured on the frame we're deciding about — it IS the fresh look, including after a
+            # stuck/blocked hit (the re-look latch is about not driving on old vision; this vision is now).
+            fresh_look = True
+        else:
+            clear = navigator.parse_clearance(cap)
+            # Look before leaping: forward needs a real caption, young enough, captured AFTER any stuck/
+            # blocked hit (the re-look latch), and not a BADFRAME. Otherwise the navigator only rotates/
+            # backs — turning is how the robot re-acquires vision, so a stale view never turns into a blind
+            # wall push.
+            cap_ts = self.buffer.caption_ts
+            fresh_look = (bool(cap) and not clear.badframe
+                          and (time.time() - cap_ts) <= NAV_FRESH_CAPTION_S
+                          and cap_ts >= self._relook_after_ts)
         mv = navigator.choose(clear, blocked_ahead=blocked, looming=looming,
-                              last_dir=self._nav_last_dir, backed_up_last=self._nav_backed_up)
+                              last_dir=self._nav_last_dir, backed_up_last=self._nav_backed_up,
+                              fresh_look=fresh_look)
         # Consume the one-shot reflex/stuck flags now that we've reacted to them.
         self._reflex_blocked = False
         self._motion_reaction = None
@@ -1414,7 +1616,8 @@ class AgentBrain:
         if action in ("left", "right"):
             self._nav_last_dir = action
 
-        await self.emit({"type": "thought", "text": f"(nav: {mv.reason})", "ts": time.time()})
+        detail = f" [{clear.raw}]" if clear.raw.startswith("depth") else ""
+        await self.emit({"type": "thought", "text": f"(nav: {mv.reason}{detail})", "ts": time.time()})
         await self._express("surprised" if (looming or blocked or action == "back") else "curious")
 
         actions: list[dict] = []
@@ -1431,6 +1634,34 @@ class AgentBrain:
             await self._safe_stop()
         await self._set_status("idle")
         return {"ok": True, "actions": actions, "nav": True, "action": action}
+
+    def _maybe_overlap_forward(self, s: Settings) -> asyncio.Task | None:
+        """Think-while-moving: on a cortex roam tick with CLEARLY open floor ahead, start one forward step
+        concurrently with the LLM call (joined before any tool executes). Conditions are strict — structured
+        `center=open`, nothing close, a fresh look, and the previous move CONFIRMED progress — so overlap only
+        happens where a wall hit is implausible. The drive still goes through the ActionExecutor -> safety
+        floor -> camera evidence exactly like any other move, and reflexes can preempt it mid-step."""
+        now = time.time()
+        if self._depth_clear is not None and (now - self._depth_clear_ts) <= 3.0:
+            # A depth measurement from the last few seconds beats any caption: measured, current geometry.
+            clear = self._depth_clear
+            if clear.close_ahead or clear.center < 1.0:
+                return None
+        else:
+            cap = self.buffer.caption
+            cap_ts = self.buffer.caption_ts
+            if not cap or (now - cap_ts) > NAV_FRESH_CAPTION_S or cap_ts < self._relook_after_ts:
+                return None
+            clear = navigator.parse_clearance(cap)
+            if clear.badframe or clear.close_ahead or clear.center < 1.0 or not clear.structured:
+                return None
+        if self._motion_state != "moved" or self._reflex_blocked or self._motion_reaction:
+            return None
+        vec = self._calib_drive("forward")
+        if not vec or not self._motion_allowed(s, resting=False):
+            return None
+        ly, rx, dur = vec
+        return asyncio.create_task(self._drive_via_executor(s, ly, rx, dur, "forward"))
 
     # --- modular vision brain (light VLM decides; Whisper hears; Piper speaks) ---
     async def _reason_vlm(self, trigger: str, s: Settings, obs: Observation, resting: bool) -> dict:
@@ -1518,6 +1749,20 @@ class AgentBrain:
         # path is applied by the callers (e.g. _reason_vlm checks safety.check_say before calling).
         await self.speech.speak(text)
         self._last_spoken = self.speech.last_spoken or self._last_spoken
+
+    async def _bark(self, event: str, s: Settings | None = None) -> None:
+        """Speak a personality one-liner for a physical event (bump/stuck/undock/low_battery). Deterministic
+        (no LLM round-trip so the reaction lands while the moment is fresh), rate-limited by the Barker, and
+        gated by the same talk/quiet rules as any speech. Fail-soft: a bark must never break the caller."""
+        try:
+            s = s or self.settings.snapshot()
+            if not self.safety.check_say(s).allowed:
+                return
+            line = self._barker.pick(getattr(s, "personality", ""), event)
+            if line:
+                await self._speak(line)
+        except Exception:  # noqa: BLE001
+            pass
 
     # --- omni brain (MiniCPM-o: vision + audio + native speech, one model) ---
     # Coarse action magnitudes/durations come from `_calib_drive` (calibration profile or motion-model seeds);
@@ -1614,8 +1859,17 @@ class AgentBrain:
     # --- helpers ---
     def _observation_message(self, obs: Observation, s: Settings, prefix: str = "", resting: bool = False) -> dict:
         bits = [obs.text_summary()]
-        if obs.caption or self.buffer.caption:
-            bits.append("WHAT YOUR EYES SEE:\n" + (obs.caption or self.buffer.caption))
+        cap = obs.caption or self.buffer.caption
+        if cap:
+            age = max(0.0, time.time() - self.buffer.caption_ts)
+            stale = age > NAV_FRESH_CAPTION_S
+            hdr = f"WHAT YOUR EYES SEE (from {age:.0f}s ago"
+            hdr += " — STALE: do not drive forward on this; turn or wait for a fresh look):\n" if stale \
+                else "):\n"
+            bits.append(hdr + cap)
+            focus = self.vision_focus()
+            if focus:
+                bits.append(f"(your eyes are currently focused on: {focus})")
         if resting:
             bits.append("You are charging/docked/resting right now — do not drive; stay put and just observe "
                         "or reply.")
@@ -1769,6 +2023,68 @@ class AgentBrain:
                               "retry_count": tr.get("retry_count"), "error": result.get("error")})
         return result
 
+    async def enter_dock_mode(self, why: str) -> None:
+        """Park AI motion for onboard docking: preempt any in-flight action, then flag dock mode (blocks AI
+        motion via _motion_block_reason) so the brain can't re-grab control and abort the robot's own
+        return-to-charger. Speech/vision/reasoning keep running — only motion is parked."""
+        self.dock_mode = True
+        self.dock_mode_since = time.monotonic()
+        with contextlib.suppress(Exception):
+            await self.executor.preempt(f"dock mode ({why})")
+        await self.emit({"type": "thought", "text": f"(dock mode — {why}; AI motion parked)", "ts": time.time()})
+
+    def exit_dock_mode(self) -> None:
+        self.dock_mode = False
+        self.dock_mode_since = 0.0
+
+    def _undock_low_threshold(self, s: Settings) -> int:
+        """Battery %% below which a user command may NOT pull the robot off the charger ("provided it's not
+        low"). Sits above the go-home trigger so a breakout can't immediately re-trigger autodock."""
+        try:
+            env = os.environ.get("AUTOBOT_MIN_UNDOCK_PCT")
+            if env:
+                return max(0, min(100, int(float(env))))
+        except (TypeError, ValueError):
+            pass
+        return max(int(getattr(s, "autodock_pct", 15) or 0) + 10, 25)
+
+    def _battery_low_for_undock(self, s: Settings) -> bool:
+        """True when the battery is KNOWN and at/below the undock threshold. Unknown battery = not low
+        (fail-operational: an explicit user command wins when we can't prove it's unsafe)."""
+        batt = (self.buffer.telemetry or {}).get("battery", -1)
+        return isinstance(batt, (int, float)) and 0 <= batt <= self._undock_low_threshold(s)
+
+    async def _break_from_dock(self, s: Settings, reason: str) -> dict:
+        """A user command arrived while parked on the charger: leave the dock and comply — UNLESS the battery
+        is low, in which case refuse (and say so). Returns {handled: False} when not docked at all (callers
+        fall through to their normal path). Re-takes the controller (go_home released it), pulses off the
+        pads, lifts dock mode and drops any leftover HOLD so the very next decision can drive."""
+        t = self.buffer.telemetry or {}
+        if not (self.dock_mode or self._resting(t)):
+            return {"ok": True, "handled": False, "note": "not on the charger"}
+        batt = t.get("battery", -1)
+        if self._battery_low_for_undock(s):
+            thr = self._undock_low_threshold(s)
+            await self.emit({"type": "thought",
+                             "text": f"(staying on the charger — battery {int(batt)}% is below {thr}%)",
+                             "ts": time.time()})
+            await self._bark("low_battery", s)
+            return {"ok": False, "handled": True,
+                    "error": f"battery {int(batt)}% too low to leave the charger (needs > {thr}%)"}
+        with contextlib.suppress(Exception):
+            await self.link.connection("start")   # go_home released the controller; take it back
+        try:
+            res = await self.link.action("undock") or {}
+        except Exception as e:  # noqa: BLE001
+            res = {"ok": False, "error": f"{type(e).__name__}: {e}"}
+        if not res.get("ok"):
+            return {"ok": False, "handled": True, "error": res.get("error") or "undock refused"}
+        self.exit_dock_mode()
+        self.executor.reset_breaker()   # a fresh user order = fresh authorization
+        await self.emit({"type": "thought", "text": f"(leaving the charger — {reason})", "ts": time.time()})
+        await self._bark("undock", s)
+        return {"ok": True, "handled": True, "undocked": True}
+
     def resume(self) -> None:
         """RESUME (operator): clear the parked state. The caller MUST have already committed the reconciled
         reset (safety.commit_reset succeeded), which is what released the master inhibit + motion latch."""
@@ -1803,23 +2119,48 @@ class AgentBrain:
         if intent == "BACK_UP":
             await self._back_up(s)
             return
+        if intent.startswith("PERSONA_"):
+            name = intent.removeprefix("PERSONA_").lower()
+            changed = self.settings.update(personality=name)
+            if changed:
+                await self.emit({"type": "settings", "changed": changed,
+                                 "settings": self.settings.public_dict()})
+            await self.emit({"type": "thought", "text": f"(personality -> {name})", "ts": time.time()})
+            # Acknowledge IN the new voice (deterministic, so the switch is audible immediately).
+            ack = {"aggro": "Fine. Aggro mode. Don't expect me to be sweet about it.",
+                   "bubbly": "Yay!! Bubbly mode activated — this is going to be SO fun!",
+                   "friendly": "Okay — back to my usual friendly self."}.get(name, "")
+            if ack and self.safety.check_say(self.settings.snapshot()).allowed:
+                await self._speak(ack)
+            return
         if intent == "HOME":
             self.behavior.set_voice_intent("return", seconds=120.0)
+            await self.enter_dock_mode("voice HOME")
             with contextlib.suppress(Exception):
+                # On Air 2 'dock' = dock + release control, so the robot's onboard docking actually runs.
                 await self.link.action("dock")
             await self.emit({"type": "thought", "text": "(heading home to dock)", "ts": time.time()})
             return
         if intent == "EXPLORE":
+            # If parked on the charger, break out first (refused only when battery is actually low).
+            brk = await self._break_from_dock(s, "told to explore")
+            if brk.get("handled") and not brk.get("ok"):
+                return
             self.settings.update(mode="explore", autonomy="auto")
             self.behavior.set_voice_intent("explore", seconds=240.0)
+            self.executor.reset_breaker()   # "go move" = fresh authorization; drop any leftover HOLD
             await self.emit({"type": "settings", "changed": ["mode", "autonomy"],
                              "settings": self.settings.public_dict()})
             await self._reason("command", self.settings.snapshot())
             return
         if intent == "COME":
+            brk = await self._break_from_dock(s, "called over")
+            if brk.get("handled") and not brk.get("ok"):
+                return
             directive = "Come to the person who called you: find them with your camera, drive over, stay near."
             self.settings.update(mode="command", directive=directive, autonomy="auto")
             self.behavior.set_voice_intent("pursue", seconds=120.0, detail=directive)
+            self.executor.reset_breaker()
             await self.emit({"type": "settings", "changed": ["mode", "directive", "autonomy"],
                              "settings": self.settings.public_dict()})
             await self._reason("command", self.settings.snapshot())
@@ -1866,6 +2207,8 @@ class AgentBrain:
             return "E-STOP latched"
         if getattr(s, "asleep", False):
             return "asleep"
+        if self.dock_mode:
+            return "docking (control released to robot)"
         if not s.allow_motion:
             return "Move ability off"
         if s.autonomy == "manual":

@@ -29,6 +29,7 @@ from .media_hub import MediaHub
 EFFECT_DOCK, EFFECT_AVOID, EFFECT_LASER = "dock", "avoid", "laser"
 EFFECT_RELEASE, EFFECT_RESUME = "release", "resume"
 EFFECT_MOVE_MODE, EFFECT_MOVE_SPEED, EFFECT_EYES = "move_mode", "move_speed", "eyes"
+EFFECT_MOTION = "motion"
 
 # named eye states -> emote (mirror proto.py / sidecar)
 _EYE_STATES = {"neutral", "happy", "sad", "angry", "surprised", "sleepy", "love", "dizzy",
@@ -198,16 +199,18 @@ class Air2NativeLink(RobotLink):
         we need the robot's mic for STT/voice commands even when we're not publishing audio."""
         if self._paused or not self._connected():
             return
-        # Poll every 8s. The robot drops its mic stream after a while (and RTM sendMessageToPeer is flaky, so a
-        # one-shot 102001 can silently fail), so we detect liveness by whether NEW audio packets arrived since
-        # last check (recency — NOT cumulative count, which never resets). If audio stalled, re-fire the FULL
+        # The robot drops its mic stream after a while (and RTM sendMessageToPeer is flaky, so a one-shot
+        # 102001 can silently fail), so we detect liveness by whether NEW audio packets arrived since last
+        # check (recency — NOT cumulative count, which never resets). If audio stalled, re-fire the FULL
         # 102001->102003 handshake to re-open the mic; while it's flowing, just keepalive 102003 (re-handshaking
         # mid-stream clicks/cuts). Drive survives the same RTM flakiness because it's spammed at 10 Hz.
-        # Re-open fast when the mic has stalled (the robot drops it between handshakes, especially with outbound
-        # talk off), back off once it's flowing so we don't thrash a healthy stream.
+        # STAY IN CALL MODE THE WHOLE TIME: a tight keepalive (5s) + fast stall re-open (2s) so listening
+        # gaps are seconds, not the 12s+ windows the old cadence allowed — the deaf periods were the #1
+        # "it doesn't hear me" complaint. Keepalives are one cheap RTM message; this does not thrash the
+        # healthy stream (full re-handshake still only happens when the mic actually stalled).
         cnt = self.hub.stats().get("audio_count", 0)
         audio_live = cnt > self._last_audio_seen
-        interval = 12 if audio_live else 3
+        interval = 5 if audio_live else 2
         if time.time() - self._audio_req_ts < interval:
             return
         self._audio_req_ts = time.time()
@@ -237,6 +240,7 @@ class Air2NativeLink(RobotLink):
                "sleeping": False, "paused": self._paused, "resting": self.is_resting(), "touched": self._touched(),
                "variant": "AIR2", "via": "native_rtm+rtc", "browser_connected": False,
                "video_frames": self.hub.stats().get("video_count", 0),
+               "video_degraded": self.hub.stats().get("degraded_count", 0),
                "audio_frames": self.hub.stats().get("audio_count", 0),
                "telemetry_age": round(self.rtm.status_age(), 2),   # genuine source-update age (HOLD-on-stale)
                "ts": time.time()}
@@ -264,6 +268,16 @@ class Air2NativeLink(RobotLink):
         if not fs.valid and not self._connected():
             fs.error = "RTM not connected (native link starting up)"
         return fs
+
+    async def restart_video(self) -> dict[str, Any]:
+        """Tear down + rejoin the RTC media session (frame-stall recovery, driven by the brain's watchdog).
+        RTM control is untouched — this can never cause or unblock motion."""
+        try:
+            await self.receiver.stop()
+            self.receiver.start()
+            return {"ok": True, "restarted": True}
+        except Exception as e:  # noqa: BLE001
+            return {"ok": False, "error": f"{type(e).__name__}: {e}"}
 
     # --- control (native RTM) ---
     async def drive(self, ly: float, rx: float, *, generation: int | None = None,
@@ -357,9 +371,13 @@ class Air2NativeLink(RobotLink):
                     self.rtm.status["eyes"] = state
                 return {**res, "eyes": state}
             return {"ok": False, "error": f"unknown eye state {state}"}
-        if n == "dock":
-            res = await self._effect(EFFECT_DOCK, {"cmd": "dock"}, source=source)
-            return {**res, "docking": res.get("ok", False)}
+        if n in ("dock", "dock_release", "go_home"):
+            # ONE dock semantics on Air 2: dock + RELEASE. A plain RTM dock while our controller keepalive is
+            # active suppresses the robot's onboard return-to-charger (it just sits there and drains), so every
+            # dock request — AI tool, voice HOME, UI, autodock — hands control back so onboard docking runs.
+            # Control is re-taken later via connection("start") / the recharge-resume manager.
+            res = await self._effect(EFFECT_DOCK, {"cmd": "dock_release"}, source=source)
+            return {**res, "docking": res.get("ok", False), "released": res.get("ok", False)}
         if n.startswith("avoid"):
             on = n != "avoid_off"
             res = await self._effect(EFFECT_AVOID, {"cmd": "avoid", "on": on}, source=source)
@@ -368,15 +386,19 @@ class Air2NativeLink(RobotLink):
             on = n not in ("laser_off", "laser_0")
             res = await self._effect(EFFECT_LASER, {"cmd": "laser", "on": on}, source=source)
             return {**res, "laser": on}
+        if n == "undock":
+            # Ticketed short forward pulse off the charging pad (mirrors the legacy SE undock: a brief ly=0.5
+            # push then zero). Same admitted/ticketed effect path as any motion — refused while latched/
+            # inhibited, and the sidecar's timed drive self-zeroes (deadman intact).
+            res = await self._effect(EFFECT_MOTION, {"cmd": "drive", "ly": 0.5, "rx": 0.0, "duration": 0.6},
+                                     source=source)
+            return {**res, "undocking": res.get("ok", False)}
         if n in ("release", "release_control"):
             res = await self._effect(EFFECT_RELEASE, {"cmd": "release"}, source=source)
             return {**res, "released": res.get("ok", False)}
         if n in ("resume", "resume_control"):
             res = await self._effect(EFFECT_RESUME, {"cmd": "resume"}, source=source)
             return {**res, "resumed": res.get("ok", False)}
-        if n in ("dock_release", "go_home"):
-            res = await self._effect(EFFECT_DOCK, {"cmd": "dock_release"}, source=source)
-            return {**res, "docking": res.get("ok", False), "released": res.get("ok", False)}
         return {"ok": False, "error": f"action '{name}' not supported on native Air2"}
 
     async def set_move_mode(self, mode: int, *, source: str = "ai") -> dict[str, Any]:

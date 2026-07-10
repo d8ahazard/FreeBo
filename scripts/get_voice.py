@@ -34,9 +34,13 @@ CATALOG: dict[str, tuple[str, str, str]] = {
     "ryan":     ("en_US-ryan-high",          "en/en_US/ryan/high",          "expressive US male (high quality)"),
     "amy":      ("en_US-amy-medium",         "en/en_US/amy/medium",         "warm US female"),
     "lessac":   ("en_US-lessac-high",        "en/en_US/lessac/high",        "clear US narrator (high quality)"),
-    # --- fun / character ---
+    # --- fun / character (base voices for the persona packs in autobot/brain/personas.py) ---
     "jarvis":   ("en_GB-alan-medium",        "en/en_GB/alan/medium",        "calm British male — Jarvis-ish"),
     "hulk":     ("en_US-ryan-high",          "en/en_US/ryan/high",          "deep expressive US male — Hulk-ish"),
+    "arnold":   ("en_US-ryan-high",          "en/en_US/ryan/high",          "deep US male — pair with fx=terminator"),
+    "hal":      ("en_US-lessac-high",        "en/en_US/lessac/high",        "measured narrator — pair with fx=hal"),
+    "samantha": ("en_US-hfc_female-medium",  "en/en_US/hfc_female/medium",  "warm female — Her-ish"),
+    "banderas": ("es_ES-davefx-medium",      "es/es_ES/davefx/medium",      "Spanish male reading English — the accent IS the effect"),
     "british":  ("en_GB-alba-medium",        "en/en_GB/alba/medium",        "British female"),
     "narrator": ("en_US-lessac-medium",      "en/en_US/lessac/medium",      "neutral US narrator"),
 }

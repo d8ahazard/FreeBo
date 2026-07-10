@@ -85,3 +85,5 @@ wheels/
 .benchmarks/
 .dock_check.jpg
 *.dock_check.jpg
+# throwaway settings-persistence file the test suite points AUTOBOT_SETTINGS_FILE at (see tests/conftest.py)
+tests/.pytest-settings.json

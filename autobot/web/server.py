@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import os
 import time
 from collections import deque
 from pathlib import Path
@@ -22,11 +23,12 @@ from fastapi.staticfiles import StaticFiles
 
 from .. import observability as obs
 from ..brain import notify, summarizer, tts
+from ..brain import personas as _personas
 from ..brain.agent import AgentBrain
 from ..brain.identity import Identity
 from ..brain.memory import Memory
 from ..brain.providers import catalog_for_ui, get_provider
-from ..config import SETTINGS
+from ..config import PERSONALITY_NAMES, SETTINGS
 from ..robot.frames import param_set_frame
 from ..robot.link import make_link
 from ..robot.overseer_gate import OverseerGate, ProposalStore
@@ -250,7 +252,8 @@ async def _startup():
     global _BG_TASKS
     _BG_TASKS = [asyncio.create_task(_telemetry_poller()),
                  asyncio.create_task(_audio_status_poller()),
-                 asyncio.create_task(_daily_memory_task())]
+                 asyncio.create_task(_daily_memory_task()),
+                 asyncio.create_task(_boot_auto_arm())]
     # §6.1: deliver each journaled event live to WS clients as a `journal_event` (thread-safe — emit() may be
     # called from worker threads). The client dedups by event id and catches up via the query API on reconnect.
     obs.set_on_emit(_journal_ws_broadcast)
@@ -283,32 +286,234 @@ async def _shutdown():
         await asyncio.to_thread(LINK.close)
 
 
-_autodock = {"active": False}
+# Boot auto-arm: run the estop->resume arming ceremony automatically once the link is up, then restore the
+# persisted autonomy — no human ceremony after a restart. Safe because it uses the exact same reconciled,
+# fail-closed transitions as the API (nothing is bypassed), and motion remains independently gated on HONEST
+# video freshness + telemetry freshness + calibration + the safety clamp. Disable with AUTOBOT_AUTO_ARM=0.
+AUTO_ARM = os.environ.get("AUTOBOT_AUTO_ARM", "1").strip().lower() in ("1", "true", "yes", "on")
+# Generous by default: a restart often trips the Enabot cloud's 429 session rate limit, which can take
+# several minutes to clear — the arm task just waits patiently (the robot is fail-safe latched meanwhile).
+AUTO_ARM_DEADLINE_S = float(os.environ.get("AUTOBOT_AUTO_ARM_DEADLINE_S", "600"))
+
+
+async def _boot_auto_arm():
+    """Bring the control plane from its fail-safe boot state (sidecar latched, process unlatched, desynced)
+    to armed+synchronized via the standard ceremony: master STOP (syncs both sides latched at one epoch/gen)
+    -> reconciled two-phase RESUME (unlatches both) -> restore the persisted autonomy. On any failure the
+    robot simply stays in the boot-safe state (latched/manual) — this task never weakens a latch by itself."""
+    if not AUTO_ARM:
+        return
+    desired = SETTINGS.snapshot().autonomy      # persisted user intent (the ceremony forces manual meanwhile)
+    with contextlib.suppress(Exception):
+        obs.emit(obs.CAT_SYSTEM, "auto_arm", "boot", outcome="started",
+                 detail={"desired_autonomy": desired})
+    deadline = time.monotonic() + AUTO_ARM_DEADLINE_S
+    connected = False
+    while time.monotonic() < deadline:
+        await asyncio.sleep(2.0)
+        try:
+            t = await LINK.telemetry()
+            if not t.get("connected"):
+                continue
+            # The estop/resume ceremony needs the RTM CONTROL plane, not just video ("connected" is true on
+            # video alone). A restart often trips the cloud's 429 rate limit for a few minutes — wait it out.
+            rtm = getattr(LINK, "rtm", None)
+            if rtm is not None and not getattr(rtm, "connected", False):
+                continue
+            connected = True
+            # Prefer arming with live, ADVANCING video (the honest frame_ts from the perceiver); after
+            # the deadline we arm anyway — motion stays blocked by the stale-video gate until frames flow.
+            v = brain.status_dict().get("video_age")
+            if v is not None and v <= SETTINGS.snapshot().video_max_age_s:
+                break
+        except Exception:  # noqa: BLE001
+            pass
+    if not connected:
+        with contextlib.suppress(Exception):
+            obs.emit(obs.CAT_SYSTEM, "auto_arm", "boot", outcome="gave_up",
+                     reason="control plane never connected")
+        await notify.send(emit, "Auto-arm gave up: robot control plane never connected (cloud rate limit or "
+                                "network?) — use STOP/Resume in the UI once it's online.",
+                          level="warning", source="freebo-autoarm")
+        return
+    # Already coherent (e.g. mock link, or a supervisor restart that kept state)? Just restore autonomy.
+    already_armed = (not brain.safety.is_master_inhibited() and not brain.safety.is_latched())
+    if already_armed:
+        rtm = getattr(LINK, "rtm", None)
+        synced = True
+        if rtm is not None and hasattr(rtm, "control_state"):
+            with contextlib.suppress(Exception):
+                synced = bool(rtm.control_state().get("synchronized", False))
+        if synced:
+            if desired != SETTINGS.snapshot().autonomy:
+                SETTINGS.update(autonomy=desired)
+                await emit({"type": "settings", "changed": ["autonomy"], "settings": SETTINGS.public_dict()})
+            with contextlib.suppress(Exception):
+                obs.emit(obs.CAT_SYSTEM, "auto_arm", "boot", outcome="already_armed",
+                         detail={"autonomy": desired})
+            return
+    # The ceremony proper. estop() may 503 while the sidecar transport warms / a cloud 429 clears — keep
+    # retrying (gently) until the overall deadline. Each attempt is the full journaled, fail-closed endpoint.
+    armed = False
+    while time.monotonic() < deadline:
+        r = await api_estop()
+        if r.status_code == 200:
+            armed = True
+            break
+        await asyncio.sleep(10.0)
+    if not armed:
+        with contextlib.suppress(Exception):
+            obs.emit(obs.CAT_SYSTEM, "auto_arm", "boot", outcome="failed", reason="estop dispatch failed")
+        await notify.send(emit, "Auto-arm failed: E-STOP transport never dispatched — use STOP/Resume in the "
+                                "UI once the robot is reachable.", level="warning", source="freebo-autoarm")
+        return                                   # fail-safe: locally latched + inhibited, robot stays put
+    await asyncio.sleep(0.5)
+    resumed = False
+    while time.monotonic() < deadline + 30.0:    # small grace past the deadline for the release half
+        r = await api_resume()
+        if r.status_code == 200:
+            resumed = True
+            break
+        await asyncio.sleep(5.0)
+    if not resumed:
+        with contextlib.suppress(Exception):
+            obs.emit(obs.CAT_SYSTEM, "auto_arm", "boot", outcome="failed", reason="resume not reconciled")
+        await notify.send(emit, "Auto-arm failed: control plane did not reconcile — use STOP/Resume in the UI.",
+                          level="warning", source="freebo-autoarm")
+        return
+    if desired != SETTINGS.snapshot().autonomy:
+        SETTINGS.update(autonomy=desired)
+        await emit({"type": "settings", "changed": ["autonomy"], "settings": SETTINGS.public_dict()})
+    with contextlib.suppress(Exception):
+        obs.emit(obs.CAT_SYSTEM, "auto_arm", "boot", outcome="armed", detail={"autonomy": desired})
+    await notify.send(emit, f"Control plane auto-armed; autonomy: {desired}.", level="info",
+                      source="freebo-autoarm")
+
+
+# Auto-recharge state machine (driven from the telemetry poller): idle -> sent (go_home dispatched, retrying
+# until charging) -> charging -> resuming (undock + resume roaming at resume_pct) -> idle.
+_autodock: dict = {"phase": "idle", "last_send": 0.0, "resume_ts": 0.0}
+AUTODOCK_RETRY_S = float(os.environ.get("AUTOBOT_AUTODOCK_RETRY_S", "120"))
+
+
+def _autodock_obs(type_: str, **detail) -> None:
+    with contextlib.suppress(Exception):
+        obs.emit(obs.CAT_SYSTEM, type_, "autodock", outcome=detail.pop("outcome", "ok"), detail=detail)
 
 
 async def _maybe_autodock(t: dict):
-    """Auto-recharge: when battery drops to/below the user's threshold (and we're not already charging),
-    send the robot to its dock once. Resets when charging resumes. 0 disables. Uses existing dock + battery
-    telemetry; goes through the link like any action (safety floor unaffected — docking isn't AI-driven motion)."""
+    """Battery go-home -> recharge -> resume-roaming cycle. `go_home` = dock + RELEASE our controller
+    heartbeat, so the robot's onboard return-to-charge actually runs (our keepalive otherwise suppresses its
+    autonomy and it drains out on the floor). While released, the brain is parked in dock mode (no AI motion).
+    Not one-shot: while low + not charging we re-send every AUTODOCK_RETRY_S. Every dispatch still goes
+    through the link's admitted/ticketed effect path — a master STOP/latch refuses it (fail-safe preserved)."""
     s = SETTINGS.snapshot()
     pct = s.autodock_pct
     if pct <= 0 or s.asleep:
         return
     batt = t.get("battery", -1)
-    charging = t.get("charge") == 1
-    if charging:
-        _autodock["active"] = False
+    if not isinstance(batt, (int, float)) or batt < 0:
         return
-    if isinstance(batt, (int, float)) and 0 <= batt <= pct and not _autodock["active"]:
-        _autodock["active"] = True
-        try:
-            # go_home = dock + RELEASE our controller heartbeat, so the robot's onboard return-to-charge can
-            # actually run (our keepalive otherwise suppresses its autonomy and it drains out on the floor).
-            await LINK.action("go_home")
-            await notify.send(emit, f"Battery {int(batt)}% — sending home + releasing control to recharge.",
-                              level="warning", source="freebo-autodock")
-        except Exception:  # noqa: BLE001
-            pass
+    charging = t.get("charge") == 1
+    now = time.monotonic()
+    phase = _autodock["phase"]
+
+    if charging:
+        if phase in ("idle", "sent"):
+            _autodock["phase"] = "charging"
+            _autodock_obs("autodock_charging", battery=int(batt))
+            if phase == "sent":
+                await notify.send(emit, f"Docked and charging at {int(batt)}%.", level="info",
+                                  source="freebo-autodock")
+        if _autodock["phase"] == "charging":
+            await _maybe_recharge_resume(int(batt), s)
+        return
+
+    # --- not charging ---
+    if phase in ("charging", "resuming"):
+        # Left the dock (resume manager finished, someone picked her up, or the charge flag dropped).
+        # ALSO lift dock mode: onboard docking is no longer in progress, and leaving it parked here wedged
+        # AI motion permanently ("docking (control released to robot)" with charge=0 — observed live July 9).
+        # If this was a momentary flap the next poll re-enters charging; if battery is still low the cycle
+        # re-dispatches go_home and re-parks. Re-take the controller so the brain can actually drive.
+        _autodock["phase"] = "idle"
+        if brain.dock_mode:
+            with contextlib.suppress(Exception):
+                await LINK.connection("start")
+            brain.exit_dock_mode()
+            _autodock_obs("autodock_left_dock", battery=int(batt))
+        return
+    # Stale dock-park watchdog: dock mode on, battery fine, and STILL not charging after a generous window —
+    # the dock attempt failed (missed the dock / lifted off / user dock order that never landed). Re-take the
+    # controller and free the brain instead of sitting wedged on "docking (control released to robot)".
+    if brain.dock_mode and batt > pct and brain.dock_mode_since \
+            and (now - brain.dock_mode_since) > 240.0:
+        with contextlib.suppress(Exception):
+            await LINK.connection("start")
+        brain.exit_dock_mode()
+        _autodock["phase"] = "idle"
+        _autodock_obs("autodock_stale_dock_cleared", battery=int(batt))
+        await notify.send(emit, f"Dock attempt didn't reach the charger (battery {int(batt)}%) — "
+                                f"re-taking control and resuming.", level="warning", source="freebo-autodock")
+        return
+    if batt > pct:
+        if phase == "sent":       # battery recovered without ever charging (bad reading?) — stand down
+            _autodock["phase"] = "idle"
+            brain.exit_dock_mode()
+        return
+    # Low battery, not charging: dispatch go_home (first time or retry after the backoff).
+    if phase == "sent" and (now - _autodock["last_send"]) < AUTODOCK_RETRY_S:
+        return
+    _autodock["phase"] = "sent"
+    _autodock["last_send"] = now
+    await brain.enter_dock_mode(f"low battery {int(batt)}%")   # park AI motion BEFORE releasing control
+    res: dict = {}
+    try:
+        res = await LINK.action("go_home") or {}
+    except Exception as e:  # noqa: BLE001
+        res = {"ok": False, "error": f"{type(e).__name__}: {e}"}
+    ok = bool(res.get("ok"))
+    _autodock_obs("autodock_go_home", outcome=("dispatched" if ok else "refused"),
+                  battery=int(batt), error=res.get("error"))
+    await notify.send(emit,
+                      (f"Battery {int(batt)}% — sending home + releasing control to recharge."
+                       if ok else
+                       f"Battery {int(batt)}% — go-home refused ({res.get('error') or 'not admitted'}); "
+                       f"retrying in {int(AUTODOCK_RETRY_S)}s."),
+                      level="warning", source="freebo-autodock")
+
+
+async def _maybe_recharge_resume(batt: int, s) -> None:
+    """While charging: when battery reaches resume_pct, re-take control, undock, and hand the floor back to
+    the brain (dock mode off -> roaming resumes under the persisted autonomy). resume_pct=0 = stay docked."""
+    rp = int(getattr(s, "resume_pct", 0) or 0)
+    if rp <= 0 or batt < rp:
+        return
+    if s.autonomy != "auto":
+        return                     # nothing to resume for — stay on the dock (manual/assist owner decides)
+    if (time.monotonic() - _autodock["resume_ts"]) < 30.0:
+        return                     # a recent undock attempt failed; don't hammer every telemetry poll
+    _autodock["phase"] = "resuming"
+    _autodock["resume_ts"] = time.monotonic()
+    _autodock_obs("autodock_resume", battery=batt, resume_pct=rp)
+    ok = False
+    try:
+        # Re-take controller ownership + media (go_home released them). Refused while latched — that's correct:
+        # a STOPped robot stays put until the operator (or boot auto-arm) lifts the STOP.
+        await LINK.connection("start")
+        res = await LINK.action("undock") or {}
+        ok = bool(res.get("ok"))
+    except Exception:  # noqa: BLE001
+        ok = False
+    if ok:
+        brain.exit_dock_mode()
+        await notify.send(emit, f"Recharged to {batt}% — undocked, resuming autonomous roaming.",
+                          level="info", source="freebo-autodock")
+    else:
+        # Stay in 'charging' and try again on a later poll (batt still >= rp).
+        _autodock["phase"] = "charging"
+        await notify.send(emit, f"Recharged to {batt}% but undock failed — will retry.", level="warning",
+                          source="freebo-autodock")
 
 
 def _feed_imu_to_slam(t: dict) -> None:
@@ -415,11 +620,19 @@ def _json_safe(obj):
 def _state_payload() -> dict:
     tts_ok, tts_backend = tts.available()
     s = SETTINGS.snapshot()
+    voices = tts.list_voices() + [f"{tts.CLONE_PREFIX}{n}" for n in tts.clone_voices()]
     return _json_safe({
         "settings": SETTINGS.public_dict(),
         "brain": brain.status_dict(),
-        "tts": {"available": tts_ok, "backend": tts_backend, "voices": tts.list_voices(),
-                "engine": s.tts_engine, "voice": s.voice},
+        "tts": {"available": tts_ok, "backend": tts_backend, "voices": voices,
+                "engine": s.tts_engine, "voice": s.voice,
+                # UI warns when the selected Piper voice isn't on disk (silent OS fallback otherwise).
+                "voice_missing": bool(s.voice and s.tts_engine == "piper"
+                                      and s.voice not in voices and not s.voice.startswith("clone:")),
+                "fx": list(tts.FX_FILTERS.keys())},
+        # Server is the single source of truth for preset catalogs — new packs/presets need no UI change.
+        "personas": _personas.catalog(),
+        "personalities": list(PERSONALITY_NAMES),
         "identity": {
             "owner": s.owner_name,
             "present": IDENTITY.present_people(),
@@ -1376,11 +1589,14 @@ _whisper = None
 
 
 def _get_whisper():
+    """Whisper for the ad-hoc endpoints (/api/voice/stt, audio diag). The LIVE mic path uses AudioSink's own
+    preloaded+warmed model (AudioSink._warm at startup); this one stays lazy — it only loads if the diag
+    endpoints are actually used. Default matches the sink (base.en beats multilingual base on English)."""
     global _whisper
     if _whisper is None:
         import os as _os
         from faster_whisper import WhisperModel
-        _whisper = WhisperModel(_os.environ.get("AUTOBOT_STT_MODEL", "base"), device="cpu", compute_type="int8")
+        _whisper = WhisperModel(_os.environ.get("AUTOBOT_STT_MODEL", "base.en"), device="cpu", compute_type="int8")
     return _whisper
 
 
@@ -1431,6 +1647,28 @@ async def api_voice_say(text: str = ""):
     if not wav:
         return Response(content=b"", status_code=503, headers={"X-Reason": "tts unavailable"})
     return Response(content=wav, media_type="audio/wav", headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/voice/download")
+async def api_voice_download(req: Request):
+    """Download a Piper voice (.onnx + config) into data/voices by raw voice id — the UI's one-click voice/
+    persona-pack fetch. Runs off the event loop; the voice list refreshes on the next /api/state poll."""
+    body = await req.json()
+    vid = str(body.get("voice", "")).strip()
+    if not vid:
+        return JSONResponse({"ok": False, "error": "voice id required"}, status_code=400)
+    res = await asyncio.to_thread(tts.download_voice, vid)
+    return JSONResponse(res, status_code=200 if res.get("ok") else 502)
+
+
+@app.post("/api/voice/clone")
+async def api_voice_clone(req: Request, name: str = ""):
+    """Create an XTTS clone voice from an uploaded reference clip (raw audio bytes in the body, any common
+    format; ~6-30 s of clean speech works best). The clip is normalized to 24 kHz mono WAV in
+    data/voices/clones/<name>/; synthesis runs on the GPU eyes service. Select it as voice `clone:<name>`."""
+    data = await req.body()
+    res = await asyncio.to_thread(tts.save_clone_ref, name, data)
+    return JSONResponse(res, status_code=200 if res.get("ok") else 400)
 
 
 @app.get("/api/memory")
@@ -1539,6 +1777,7 @@ async def api_control(req: Request):
         with contextlib.suppress(Exception):
             await brain.executor.preempt("manual takeover")
             brain.executor.reset_breaker()
+            brain.exit_dock_mode()      # the human is in control; dock parking no longer applies
         d = brain.safety.check_drive(s, body.get("ly", 0.0), body.get("rx", 0.0),
                                      body.get("duration", 0.4), source="manual")
         if not d.allowed:

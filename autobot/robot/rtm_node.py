@@ -201,9 +201,14 @@ class RtmNode:
 
     def _serve(self, node: str) -> None:
         self._kill_stale_sidecars()
+        # encoding MUST be pinned: text=True alone uses the locale codec (cp1252 on Windows), and a robot
+        # telemetry byte it can't decode (seen live: 0x90) raised UnicodeDecodeError in the stdout reader —
+        # killing + respawning the sidecar every ~17s (telemetry permanently stale, motion blocked). Node
+        # writes UTF-8; errors="replace" makes a garbled byte cosmetic instead of fatal.
         self._proc = subprocess.Popen(
             [node, str(SIDECAR)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE, text=True, bufsize=1, cwd=str(REPO_ROOT))
+            stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace",
+            bufsize=1, cwd=str(REPO_ROOT))
         self._emit_obs("system.lifecycle", "sidecar_spawn", outcome="ok", detail={"pid": self._proc.pid})
         self._stderr_thread = threading.Thread(target=self._drain_stderr, args=(self._proc,),
                                                name="rtm-stderr", daemon=True)

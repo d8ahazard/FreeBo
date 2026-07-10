@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api, connectWs } from "../api";
-import type { AudioStatus, AutobotEvent, BrainStatus, EventRow, FeedItem, Identity, OverseerLogItem, PendingApproval, Settings, Telemetry, TtsState } from "../types";
+import type { AudioStatus, AutobotEvent, BrainStatus, EventRow, FeedItem, Identity, OverseerLogItem, PendingApproval, PersonaPack, Settings, Telemetry, TtsState } from "../types";
 
 // Bounded client-side journal buffer: the /ws channel seeds a catch-up window then streams live events.
 // Cap keeps browser memory bounded; dedup by event id suppresses overlap between catch-up and live.
@@ -14,6 +14,8 @@ export function useAutobot() {
   const [telemetry, setTelemetry] = useState<Telemetry>({});
   const [brain, setBrain] = useState<BrainStatus | null>(null);
   const [tts, setTts] = useState<TtsState | null>(null);
+  const [personas, setPersonas] = useState<PersonaPack[]>([]);
+  const [personalities, setPersonalities] = useState<string[]>([]);
   const [feed, setFeed] = useState<FeedItem[]>([]);
   const [identity, setIdentity] = useState<Identity | null>(null);
   const [approvals, setApprovals] = useState<PendingApproval[]>([]);
@@ -22,6 +24,10 @@ export function useAutobot() {
   const [estopLatched, setEstopLatched] = useState(false);
   const [audioStatus, setAudioStatus] = useState<AudioStatus | null>(null);
   const [journalEvents, setJournalEvents] = useState<EventRow[]>([]);
+  // Bumped on every WS "hello" (each (re)connect gets one). Streaming consumers key on it: a server restart
+  // kills long-lived responses (the MJPEG <img>) which never retry on their own — the WS reconnect is the
+  // reliable "the server is back" signal, so bumping this re-opens them without a page reload.
+  const [wsEpoch, setWsEpoch] = useState(0);
   const journalIds = useRef<Set<string>>(new Set());
 
   const pushJournal = useCallback((ev: EventRow) => {
@@ -58,6 +64,7 @@ export function useAutobot() {
       setConnected(true);
       switch (e.type) {
         case "hello":
+          setWsEpoch((n) => n + 1);
           setSettings(e.settings);
           setBrain(e.brain);
           setTts(e.tts);
@@ -143,21 +150,26 @@ export function useAutobot() {
     [pushFeed, pushOverseer, pushJournal]
   );
 
+  const loadState = useCallback(async () => {
+    const s = await api.state();
+    setSettings(s.settings);
+    setBrain(s.brain);
+    setTts(s.tts);
+    setPersonas(s.personas ?? []);
+    setPersonalities(s.personalities ?? []);
+    if (typeof s.brain?.estop_latched === "boolean") setEstopLatched(s.brain.estop_latched);
+    if (s.audio) setAudioStatus(s.audio);
+    if (s.identity) {
+      setIdentity(s.identity);
+      setApprovals(s.identity.pending ?? []);
+    }
+  }, []);
+
   useEffect(() => {
-    api.state().then((s) => {
-      setSettings(s.settings);
-      setBrain(s.brain);
-      setTts(s.tts);
-      if (typeof s.brain?.estop_latched === "boolean") setEstopLatched(s.brain.estop_latched);
-      if (s.audio) setAudioStatus(s.audio);
-      if (s.identity) {
-        setIdentity(s.identity);
-        setApprovals(s.identity.pending ?? []);
-      }
-    });
+    void loadState();
     const off = connectWs(onEvent);
     return off;
-  }, [onEvent]);
+  }, [onEvent, loadState]);
 
   const save = useCallback(async (changes: Partial<Settings>) => {
     const res = await api.saveSettings(changes);
@@ -165,5 +177,6 @@ export function useAutobot() {
     return res;
   }, []);
 
-  return { settings, telemetry, brain, tts, feed, identity, approvals, overseerLog, connected, estopLatched, audioStatus, journalEvents, save, pushFeed };
+  // refreshState re-pulls /api/state — used after voice downloads so the voice list + pack readiness update.
+  return { settings, telemetry, brain, tts, personas, personalities, feed, identity, approvals, overseerLog, connected, estopLatched, audioStatus, journalEvents, wsEpoch, save, pushFeed, refreshState: loadState };
 }

@@ -9,6 +9,7 @@ the AI provider. The only robot-link knob here is `robot_link` (native|mock), a 
 """
 from __future__ import annotations
 
+import json
 import os
 import threading
 from dataclasses import dataclass, field
@@ -104,6 +105,11 @@ DEFAULT_PERSONA = (
     "and you take pride in remembering people, places, and things and being useful around the home."
 )
 
+# Valid preset names (kept here so config validation stays dependency-free; the preset CONTENT lives in
+# autobot/brain/personality.py and autobot/brain/tts.py respectively — keep the two in sync).
+PERSONALITY_NAMES = ("friendly", "bubbly", "aggro", "terminator", "butler", "hal", "samantha", "suave")
+VOICE_FX_NAMES = ("none", "terminator", "chipmunk", "demon", "hal", "jarvis")
+
 
 @dataclass
 class Settings:
@@ -175,17 +181,28 @@ class Settings:
     goal: str = field(default_factory=lambda: os.environ.get("AUTOBOT_GOAL", DEFAULT_GOAL))
 
     # --- voice / TTS (USER-editable) ---
-    # tts_engine: "piper" (fast local neural voices; preferred) or "os" (SAPI/say/espeak fallback).
-    # voice: a Piper voice id or path under data/voices/ (empty = first available / OS default voice).
+    # tts_engine: "piper" (fast local neural voices; preferred), "xtts" (true voice clones via the GPU eyes
+    # service; falls back to piper), or "os" (SAPI/say/espeak fallback).
+    # voice: a Piper voice id or path under data/voices/, or "clone:<name>" for an XTTS clone
+    # (empty = first available / OS default voice).
     tts_engine: str = field(default_factory=lambda: os.environ.get("AUTOBOT_TTS_ENGINE", "piper"))
     voice: str = field(default_factory=lambda: os.environ.get("AUTOBOT_VOICE", ""))
+    # voice_fx: post-synthesis ffmpeg effect chain (see VOICE_FX_NAMES / FX_FILTERS in brain/tts.py) applied
+    # to ANY engine/voice — e.g. terminator = pitch-down + metallic doubling on a deep male voice.
+    voice_fx: str = field(default_factory=lambda: os.environ.get("AUTOBOT_VOICE_FX", "none"))
 
-    # Auto-recharge: dock automatically when battery <= this % (0 disables). Resumes when charged.
-    autodock_pct: int = field(default_factory=lambda: int(_env_float("AUTOBOT_AUTODOCK_PCT", 0)))
+    # Auto-recharge cycle: go home + release control when battery <= autodock_pct (0 disables); once charging
+    # and battery >= resume_pct, re-take control, undock, and resume roaming (0 = stay docked until a human
+    # intervenes). Defaults ON at 15%/90% — a fully autonomous robot must manage its own battery.
+    autodock_pct: int = field(default_factory=lambda: int(_env_float("AUTOBOT_AUTODOCK_PCT", 15)))
+    resume_pct: int = field(default_factory=lambda: int(_env_float("AUTOBOT_RESUME_PCT", 90)))
 
     # --- persona / identity (USER-ONLY) ---
     robot_name: str = field(default_factory=lambda: os.environ.get("AUTOBOT_NAME", "Autobot"))
     persona: str = field(default_factory=lambda: os.environ.get("AUTOBOT_PERSONA", DEFAULT_PERSONA))
+    # Personality preset: HOW it talks, layered on top of `persona` (WHO it is). Presets live in
+    # autobot/brain/personality.py (friendly/bubbly/aggro); switchable live from the UI or by voice.
+    personality: str = field(default_factory=lambda: os.environ.get("AUTOBOT_PERSONALITY", "friendly"))
     owner_name: str = field(default_factory=lambda: os.environ.get("AUTOBOT_OWNER", ""))
     # Only act on a heard utterance if it addresses the robot by name (voice/text input). Default off so
     # the autonomous tick keeps working with no audio.
@@ -207,6 +224,10 @@ class Settings:
     telemetry_max_age_s: float = field(default_factory=lambda: _env_float("AUTOBOT_TELEMETRY_MAX_AGE", 5.0))
 
     _lock: threading.RLock = field(default_factory=threading.RLock, repr=False, compare=False)
+    # Persistence: when set (only on the process-wide SETTINGS), UI changes are saved here and reloaded at
+    # boot — so autonomy/goal/toggles survive an app restart instead of silently reverting to env defaults.
+    # Snapshots/copies never persist (the path is not in _FIELD_NAMES). Secrets are NOT written (see _save).
+    _persist_path: str | None = field(default=None, repr=False, compare=False)
 
     # -- user-editable keys from the UI; user-only fields are explicitly listed --
     USER_EDITABLE = {
@@ -215,8 +236,8 @@ class Settings:
         "talk_enabled", "allow_think", "allow_motion", "allow_video", "allow_audio_in", "asleep",
         "overseer", "supervisor", "confirm_motion", "require_calibration",
         "autonomy", "mode", "directive", "max_speed", "tick_seconds", "goal",
-        "tts_engine", "voice", "autodock_pct",
-        "robot_name", "persona", "owner_name", "require_name", "obey_owner_only",
+        "tts_engine", "voice", "voice_fx", "autodock_pct", "resume_pct",
+        "robot_name", "persona", "personality", "owner_name", "require_name", "obey_owner_only",
         "robot_variant", "setup_complete",
         "video_max_age_s", "telemetry_max_age_s",
     }
@@ -232,11 +253,15 @@ class Settings:
                     v = max(0.0, min(1.0, float(v)))
                 elif k == "tick_seconds":
                     v = max(0.5, min(60.0, float(v)))
-                elif k == "autodock_pct":
+                elif k in ("autodock_pct", "resume_pct"):
                     v = max(0, min(100, int(v)))
                 elif k in ("video_max_age_s", "telemetry_max_age_s"):
                     v = max(0.2, min(30.0, float(v)))
-                elif k == "tts_engine" and v not in ("piper", "os"):
+                elif k == "tts_engine" and v not in ("piper", "os", "xtts"):
+                    continue
+                elif k == "voice_fx" and v not in VOICE_FX_NAMES:
+                    continue
+                elif k == "personality" and v not in PERSONALITY_NAMES:
                     continue
                 elif k == "robot_variant":
                     v = str(v).upper()
@@ -255,7 +280,38 @@ class Settings:
                 if getattr(self, k) != v:
                     setattr(self, k, v)
                     applied.append(k)
+            if applied and self._persist_path:
+                self._save()
         return applied
+
+    def _save(self) -> None:
+        """Atomically persist the user-editable state (called under the lock). `ai_api_key` is deliberately
+        excluded — secrets stay in .env/environment only. Fail-soft: persistence must never crash a change."""
+        try:
+            keys = sorted(self.USER_EDITABLE - {"ai_api_key"})
+            d = {k: getattr(self, k) for k in keys}
+            os.makedirs(os.path.dirname(self._persist_path), exist_ok=True)
+            tmp = self._persist_path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(d, f, indent=2, sort_keys=True)
+            os.replace(tmp, self._persist_path)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def attach_persistence(self, path: str) -> list[str]:
+        """Load previously persisted user settings (they OVERRIDE env defaults — the user's last intent wins)
+        and arm saving for future updates. Returns the keys restored. Fail-soft on a missing/corrupt file."""
+        data: dict = {}
+        try:
+            if os.path.isfile(path):
+                with open(path, encoding="utf-8") as f:
+                    data = json.load(f) or {}
+        except Exception:  # noqa: BLE001
+            data = {}
+        restored = self.update(**{k: v for k, v in data.items() if k in self.USER_EDITABLE}) if data else []
+        with self._lock:
+            self._persist_path = path      # arm saving AFTER the restore (no rewrite churn during load)
+        return restored
 
     def summarizer_model(self) -> str:
         """The heavy model for daily memory work; falls back to the fast model if unset."""
@@ -301,12 +357,15 @@ _FIELD_NAMES = [
     "talk_enabled", "allow_think", "allow_motion", "allow_video", "allow_audio_in", "asleep",
     "overseer", "supervisor", "confirm_motion", "require_calibration",
     "autonomy", "mode", "directive", "max_speed", "tick_seconds", "goal",
-    "tts_engine", "voice", "autodock_pct",
-    "robot_name", "persona", "owner_name", "require_name", "obey_owner_only",
+    "tts_engine", "voice", "voice_fx", "autodock_pct", "resume_pct",
+    "robot_name", "persona", "personality", "owner_name", "require_name", "obey_owner_only",
     "max_move_duration", "max_actions_per_tick", "history_turns",
     "video_max_age_s", "telemetry_max_age_s",
 ]
 
 
-# Process-wide live settings.
+# Process-wide live settings. Persisted user overrides (data/settings.json) are restored on top of env
+# defaults, then future UI changes keep saving there — autonomy/goal/toggles survive restarts.
 SETTINGS = Settings()
+SETTINGS.attach_persistence(os.environ.get("AUTOBOT_SETTINGS_FILE") or os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data", "settings.json"))

@@ -38,15 +38,42 @@ There are three ways the brain can be wired:
   move (`forward|left|right|back|stop`). Fast and fully local, but it **bypasses tools/memory/skills** — no
   curated memory, no places, no Home Assistant, no MCP.
 - **hybrid — REFLEX + CORTEX** (`AUTOBOT_AI_PROVIDER=hybrid`, recommended): the two tiers are split.
-  - **Perception tier (the eyes):** the VLM service runs continuously in the background
-    (`AUTOBOT_CAPTION_SECONDS`), turning each frame into a concise `SCENE/OBJECTS/PEOPLE/PATHS` description
-    (`POST /vlm/perceive`). It never decides a move.
-  - **Cortex tier (the thinking):** `AUTOBOT_AI_MODEL` (an OpenAI-compatible model, e.g. `qwen2.5:7b` via
+  - **Perception tier (the eyes):** the eyes service (`scripts/vlm_service.py`) runs TWO models with
+    strictly separated jobs. The VLM (Qwen3-VL-8B — chosen after MiniCPM-V proved spatially blind both live
+    and on benchmarks) describes SEMANTICS only: `SCENE/OBJECTS/PEOPLE` (+`FOCUS`). GEOMETRY — the
+    `PATHS: left=open|partial|blocked center=... right=...` and `NEAREST:` lines — is MEASURED by a
+    monocular metric-depth model (Depth Anything V2 metric-indoor) over the drive-corridor band of the
+    frame, in ~30 ms; when depth is up the VLM's guessed PATHS/NEAREST lines are replaced with the measured
+    ones (a language model is never trusted for clearance). A whole-frame `BADFRAME` sentinel covers
+    garbled/blank frames (a BADFRAME never overwrites the last good caption — the caption just goes stale,
+    which correctly blocks blind forward motion). The eyes never decide a move.
+  - **Fresh clearance per move (`POST /vlm/clearance`):** the midbrain navigator fetches a depth-only
+    clearance for the CURRENT frame right before every roam decision (~100 ms round trip), so motion rides
+    on measured, current geometry instead of a seconds-old caption; the caption path remains the fallback
+    when depth is unavailable. Thresholds: `VLM_DEPTH_OPEN_M` / `VLM_DEPTH_BLOCK_M` / `VLM_DEPTH_CLOSE_M`.
+  - **Cortex-steered focus:** the cortex can call `set_vision_focus("the cat")` — every subsequent perceive
+    then appends a `FOCUS:` line reporting on it. Bounded + TTL'd (~4 min) so a stale goal can't steer
+    perception forever. This is how "go find the cat" makes the eyes actively look for a cat.
+  - **Midbrain navigator (no LLM):** routine roaming moves are chosen deterministically from the parsed
+    clearance + CPU reflexes (`autobot/brain/navigator.py`); the cortex takes every `CORTEX_EVERY`-th roam
+    tick for cognition/narration/memory. **Look before leaping:** a `forward` step requires a caption younger
+    than ~6 s that was captured after any stuck/blocked hit (the re-look latch) — with stale/missing/BADFRAME
+    vision the navigator only rotates (turning re-acquires vision). **Wall protocol:** a confirmed
+    stuck/blocked forward first backs up, then turns toward the more open side, and forward stays refused
+    until a genuinely fresh look arrives.
+  - **Think while rolling:** on a cortex roam tick with structured `center=open`, nothing close, a fresh look
+    and a previous CONFIRMED 'moved', the brain starts one forward step concurrently with the LLM call and
+    joins it before any tool executes. The step goes through the same ActionExecutor -> safety -> evidence
+    path and reflexes can still preempt it.
+  - **Cortex tier (the thinking):** `AUTOBOT_AI_MODEL` (an OpenAI-compatible model, e.g. `qwen3:30b` via
     Ollama) runs the full tool-calling loop — memory, talking, curiosity, places, Home Assistant, MCP. It
-    reads the VLM's description as its sight (text-only, so the cortex can be a fast non-vision model).
+    reads the VLM's description as its sight (text-only, so the cortex can be a fast non-vision model),
+    annotated with the caption's AGE and an explicit STALE warning when it's too old to drive on.
   - **Reflex layer (no LLM):** a fast watcher stops the robot the instant the ToF/IR sensor reports an
     obstacle closer than `AUTOBOT_REFLEX_STOP_CM`, then arms a "turn, don't push forward" hint for the next
-    cortex decision. Still routed through `safety.py`; complements the native deadman watchdog.
+    cortex decision. Still routed through `safety.py`; complements the native deadman watchdog. The camera
+    looming reflex ignores frames flagged `degraded` by the receiver's corruption gate (see
+    [NATIVE_AIR2.md](NATIVE_AIR2.md)).
   - **Fail-soft eyes:** if the VLM service goes unreachable while hybrid is selected, the brain logs once and
     falls back to single-model perception (the cortex sees the camera frame directly) until the service
     returns — it never goes blind or stalls.
@@ -93,6 +120,7 @@ moves anything) + a row below.
 | core | `drive` | `direction` or `{ly,rx}`, `speed`, `duration` | owner; clamped to `max_speed`, duration capped |
 | core | `stop` | — | anyone; always allowed |
 | core | `look` | — | anyone; fresh snapshot next turn |
+| core | `set_vision_focus` | `text` | anyone; bounded + TTL'd hint forwarded to the VLM eyes |
 | core | `say` | `text` | anyone; dropped unless `talk_enabled` |
 | core | `set_eyes` | `animation` | anyone |
 | core | `set_toggle` | `feature`∈{night,avoid,fall,patrol,eyes}, `on` | owner |
@@ -126,6 +154,37 @@ observations are novelty-gated (via the curiosity signal) so a slowly changing v
 `config.py` holds `robot_name`, `persona`, `owner_name`, and two toggles. The name + persona go into the
 system prompt. `require_name`: when on, spoken audio is only acted on if it contains the robot's name (UI
 chat is always treated as directly addressed). This is how it "only responds to its name".
+
+## Personality presets (`personality.py`)
+
+`config.personality` selects HOW the robot talks, layered ON TOP of `persona` (WHO it is):
+
+- **friendly** (default) — the current warm companion voice, no style delta.
+- **bubbly** — extra enthusiastic, exclamation-heavy, narrates its little discoveries.
+- **aggro** — grumpy and foul-mouthed (swears at walls it bumps into, complains theatrically) but still
+  loyal and compliant. Insults obstacles, never people.
+
+Each preset carries a `STYLE:` block injected into the cortex system prompt (rebuilt every tick, so
+switching is instant) plus **event barks**: deterministic one-liners for `bump`/`stuck`/`undock`/
+`low_battery` spoken WITHOUT an LLM round-trip when something physical happens (aggro: "oh for fuck's
+sake, a wall"). Barks route through the same `_speak` path as everything else — the talk toggle and QUIET
+gating still apply — and a `Barker` rate limiter (one bark per ~20s, ~45s per event type) keeps a
+wall-grinding session from chain-swearing. Switch from the UI (Config → Personality), by voice/console
+("be aggro" / "be bubbly" / "be nice" — owner-gated intents), or `AUTOBOT_PERSONALITY`. Independent of
+`voice_fx` (see [VOICES.md](VOICES.md)): aggro + terminator stacks.
+
+## Charge breakout — commands beat the charger (unless low)
+
+A user command that needs motion no longer dies against the "resting" gate while the robot is parked on
+the dock. `agent._break_from_dock` re-takes the controller (`connection start` — `go_home` released it),
+pulses off the pads (`undock`), lifts dock mode and clears any leftover circuit-breaker HOLD, so the very
+next decision can drive. It REFUSES (and the robot says so) when the battery is at/below
+`max(autodock_pct + 10, 25)`%% (override: `AUTOBOT_MIN_UNDOCK_PCT`) — a breakout can't land below the
+go-home trigger. Wired three ways: the EXPLORE/COME voice intents call it directly; the cortex keeps the
+`undock` tool available while docked (previously ALL motion tools were stripped, so a docked robot had no
+physical way to obey "go find the cat") and is prompted to undock-first on request; the `undock` tool
+itself routes through the same helper. The autodock manager re-dispatches go-home normally if the battery
+later drains to `autodock_pct` mid-task.
 
 ## Identity + owner authority (`identity.py`)
 
@@ -176,9 +235,20 @@ cortex LLM handles paraphrases via the `behavior` skill tools (`set_mode`, `stay
 
 - STOP / QUIET / SLEEP / SPEAK_UP / BACK_UP — always honored (even from a non-owner).
 - GO EXPLORE / GO HOME (dock) / COME HERE — owner-gated when `obey_owner_only` is on.
+- BE AGGRO / BE BUBBLY / BE NICE — personality switch (owner-gated); acknowledged in the NEW voice.
+  EXPLORE/COME also break the robot off the charger first when it's docked with a healthy battery
+  (see "Charge breakout" above).
 
 Matched orders post a high-priority `command` event handled by `agent._apply_command`; STOP also fires an
 immediate stop. STOP/QUIET use a hold scope / `safety.set_quiet`; SLEEP triggers go-dark.
+
+**Overheard vs typed** (July 9): typed/dashboard input uses the full matcher (`match`). MIC speech uses
+`match_spoken`, which only treats an utterance as a command when it contains the robot's name or is a short
+imperative (≤4 words) — ambient household talk ("stay right there!" yelled at the cat) is full of trigger
+words, and a false STOP is a persisted master inhibit. The prompt likewise marks mic speech as OVERHEARD so
+the cortex doesn't `stay`/`stop` on chatter that wasn't directed at the robot. EXPLORE/COME (voice or the
+`set_mode`/`come_here` tools) also clear a leftover circuit-breaker HOLD — a fresh movement order is fresh
+authorization.
 
 ## Curiosity & spatial coverage (`curiosity.py`)
 

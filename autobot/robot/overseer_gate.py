@@ -114,6 +114,14 @@ class OverseerGate(RobotLink):
     async def snapshot(self) -> tuple[bytes | None, str | None]:
         return await self._inner.snapshot()
 
+    async def snapshot_sample(self):
+        # Delegate so sequence-aware freshness/evidence survives the wrapper (the base default would strip seq).
+        return await self._inner.snapshot_sample()
+
+    async def restart_video(self) -> dict[str, Any]:
+        # Media-only stall recovery — a read-side path, never an effect verb; always passes through.
+        return await self._inner.restart_video()
+
     async def connection(self, state: str) -> dict[str, Any]:
         return await self._inner.connection(state)
 

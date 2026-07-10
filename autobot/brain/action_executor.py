@@ -27,8 +27,10 @@ from __future__ import annotations
 
 import asyncio
 import itertools
+import os
 import time
 import uuid
+from collections import deque
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Awaitable, Callable, Optional
@@ -36,6 +38,16 @@ from typing import Awaitable, Callable, Optional
 from ..diagnostics.motion import classify_motion, frame_diff
 
 EmitFn = Optional[Callable[[dict], Awaitable[None]]]
+
+# Circuit-breaker HOLD auto-recovery (bounded). A HOLD from transient causes (loom barge-in fallout, a brief
+# video stall, one bad patch of floor) used to freeze autonomy FOREVER until a human drove manually. Now a
+# HOLD auto-releases after a cooldown, at most HOLD_RELEASE_MAX times per rolling window — a genuinely stuck
+# robot exhausts the budget quickly and stays held (no endless grinding against a wall). The releases only
+# re-ADMIT attempts: every retried move still passes the stale-video guard, safety clamp, and ticket admission
+# inside run_drive. 0 disables auto-release (old operator-only behavior). See docs/MOTION.md.
+HOLD_RELEASE_S = float(os.environ.get("AUTOBOT_HOLD_RELEASE_S", "60"))
+HOLD_RELEASE_MAX = int(os.environ.get("AUTOBOT_HOLD_RELEASE_MAX", "3"))
+HOLD_RELEASE_WINDOW_S = 600.0   # rolling budget window for auto-releases
 
 
 class State(str, Enum):
@@ -118,7 +130,8 @@ class ActionExecutor:
     def __init__(self, link, safety, *, emit: EmitFn = None, metrics=None,
                  evidence_timeout: float = 1.5, settle: float = 0.3, poll: float = 0.05,
                  video_max_age: float = 2.0, hold_threshold: int = 2,
-                 execution_grace: float = 3.0, stop_timeout: float = 2.0) -> None:
+                 execution_grace: float = 3.0, stop_timeout: float = 2.0,
+                 hold_release_s: Optional[float] = None, hold_release_max: Optional[int] = None) -> None:
         self.link = link
         self.safety = safety
         self.emit = emit
@@ -136,9 +149,15 @@ class ActionExecutor:
         self._lock = asyncio.Lock()
         self._ids = itertools.count(1)
         # Circuit breaker: after `hold_threshold` consecutive failed/unknown/stuck/blocked attempts (incl.
-        # oscillating recoveries), enter HOLD — refuse further motion until a manual reset / fresh authorization.
+        # oscillating recoveries), enter HOLD — refuse further motion until a manual reset, a confirmed move,
+        # or a bounded auto-release (see module header).
         self._hold = False
         self._nonprogress = 0
+        self.hold_release_s = HOLD_RELEASE_S if hold_release_s is None else float(hold_release_s)
+        self.hold_release_max = HOLD_RELEASE_MAX if hold_release_max is None else int(hold_release_max)
+        self._hold_since = 0.0
+        self._hold_releases: deque[float] = deque()   # monotonic timestamps of auto-releases (rolling budget)
+        self._hold_exhausted_logged = False
         # Stop-dispatch instrumentation (P0.8/Correction 3): the monotonic time IMMEDIATELY BEFORE link.stop()
         # is invoked (the acceptance reference) and when it returns (completion, a separate metric).
         self.last_stop_dispatch_ts = 0.0
@@ -150,29 +169,68 @@ class ActionExecutor:
         return a if (a and a.state not in TERMINAL) else None
 
     def in_hold(self) -> bool:
+        """Current HOLD state, applying the bounded auto-release when its cooldown has elapsed. The release
+        only re-admits ATTEMPTS — a retried move still passes the stale-video guard, safety clamp, and ticket
+        admission in run_drive, so this can never move a robot that shouldn't move."""
+        if self._hold and self.hold_release_s > 0:
+            now = time.monotonic()
+            if (now - self._hold_since) >= self.hold_release_s:
+                while self._hold_releases and (now - self._hold_releases[0]) > HOLD_RELEASE_WINDOW_S:
+                    self._hold_releases.popleft()
+                if len(self._hold_releases) < self.hold_release_max:
+                    self._hold_releases.append(now)
+                    self._hold = False
+                    self._nonprogress = 0
+                    self._obs_hold("auto_release", released=True,
+                                   releases_in_window=len(self._hold_releases))
+                elif not self._hold_exhausted_logged:
+                    # Budget exhausted: the robot is likely GENUINELY stuck — stay held (operator needed).
+                    self._hold_exhausted_logged = True
+                    self._obs_hold("auto_release_exhausted", released=False,
+                                   releases_in_window=len(self._hold_releases))
         return self._hold
 
     def reset_breaker(self) -> None:
         """Leave HOLD and clear the non-progress counter. Called on a manual takeover / explicit resume — a
-        deliberate, human-authorized decision (HOLD never clears itself by retrying)."""
+        deliberate, human-authorized decision. (Bounded time-based auto-release lives in `in_hold()`.)"""
         self._hold = False
         self._nonprogress = 0
+        self._hold_exhausted_logged = False
+
+    def _obs_hold(self, type_: str, **detail) -> None:
+        """One structured journal record per breaker transition (sync-safe; never raises)."""
+        try:
+            from .. import observability as _obs
+            _obs.emit(_obs.CAT_MOTION, type_, "circuit-breaker",
+                      outcome=("released" if detail.get("released") else "held"), detail=detail)
+        except Exception:  # noqa: BLE001
+            pass
 
     def _note_outcome(self, a: Action) -> None:
         """Fold a terminal action into the circuit breaker. Progress (SUCCEEDED == a confirmed 'moved') resets
         it; a cancelled action is intentional and ignored; the breaker-refusal action does not re-count itself.
-        FAILED (incl. stuck/blocked/link-reject/timeout) and UNKNOWN are non-progress -> HOLD at the threshold."""
+        FAILED (incl. stuck/link-reject/timeout after a real attempt) and UNKNOWN are non-progress -> HOLD at
+        the threshold. PRE-EXECUTION refusals never count: a "blocked: ..." policy/admission denial (behavior
+        scope hold, safety clamp, ticket superseded) and the stale-video guard mean NO physical attempt was
+        made — the breaker exists to detect a robot that TRIES to move and doesn't, not to punish periods
+        where policy says "don't move" (that was wedging HOLD permanently during behavior-hold windows)."""
         if a.state == State.CANCELLED:
             return
-        if a.state == State.FAILED and a.reason.startswith("circuit breaker"):
+        if a.state == State.FAILED and a.reason.startswith(("circuit breaker", "blocked:")):
+            return
+        if a.state == State.UNKNOWN and a.reason.startswith("video stale/missing"):
             return
         if a.state == State.SUCCEEDED:        # only a confirmed 'moved' reaches SUCCEEDED now
             self._nonprogress = 0
             self._hold = False
+            self._hold_exhausted_logged = False
             return
         if a.state in (State.FAILED, State.UNKNOWN):
             self._nonprogress += 1
             if self._nonprogress >= self.hold_threshold:
+                if not self._hold:
+                    self._hold_since = time.monotonic()
+                    self._obs_hold("hold_entered", released=False, nonprogress=self._nonprogress)
                 self._hold = True
 
     def _new_id(self) -> str:
@@ -269,9 +327,10 @@ class ActionExecutor:
             t0 = time.perf_counter()
             try:
                 await self._emit({"type": "action", **a.to_dict(), "ts": time.time()})
-                # Circuit breaker: while in HOLD, refuse motion until a manual reset / fresh authorization.
-                # (Recovery sources do NOT bypass HOLD — UNKNOWN/stuck must not escalate into more motion.)
-                if self._hold and source in ("ai", "recovery"):
+                # Circuit breaker: while in HOLD, refuse motion until a manual reset / fresh authorization /
+                # the bounded auto-release (in_hold applies it). (Recovery sources do NOT bypass HOLD —
+                # UNKNOWN/stuck must not escalate into more motion.)
+                if self.in_hold() and source in ("ai", "recovery"):
                     await self._set_state(a, State.FAILED, "circuit breaker: HOLD — manual reset required")
                     return a
 

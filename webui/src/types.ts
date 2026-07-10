@@ -31,11 +31,16 @@ export interface Settings {
   max_speed: number;
   tick_seconds: number;
   goal: string;
-  tts_engine: "piper" | "os";
+  tts_engine: "piper" | "os" | "xtts";
   voice: string;
+  // FX + personality preset names are server-driven (see TtsState.fx and the /api/state `personalities`
+  // list) so new presets never require a UI change.
+  voice_fx?: string;
   autodock_pct: number;
+  resume_pct: number;
   robot_name: string;
   persona: string;
+  personality?: string;
   owner_name: string;
   require_name: boolean;
   obey_owner_only: boolean;
@@ -49,6 +54,21 @@ export interface TtsState {
   voices?: string[];
   engine?: string;
   voice?: string;
+  voice_missing?: boolean;
+  fx?: string[];
+}
+
+// A one-click character bundle: voice + FX + personality preset + persona text (autobot/brain/personas.py).
+export interface PersonaPack {
+  id: string;
+  label: string;
+  blurb: string;
+  voice: string;
+  voice_fx: string;
+  personality: string;
+  persona: string;
+  suggested_name: string;
+  voice_installed: boolean;
 }
 
 export interface PendingApproval {

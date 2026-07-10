@@ -42,6 +42,8 @@ class VideoFrame:
     wall_ts: float                 # local monotonic clock (time.monotonic) when assembled
     keyframe: bool = False         # True if the AU contained an IRAP/IDR NAL (relocalization anchor)
     annexb: Optional[bytes] = None # the raw Annex-B access unit (so a consumer can re-decode/record)
+    degraded: bool = False         # failed the receiver's corruption check (grey/flat decode garbage) —
+                                   # counts for stream liveness but must not feed vision/evidence/UI
 
     @property
     def t_seconds(self) -> float:
@@ -125,9 +127,11 @@ class MediaHub:
         self._asubs: list[AudioSub] = []
         self._lock = threading.RLock()
         self._latest: Optional[VideoFrame] = None
+        self._latest_good: Optional[VideoFrame] = None   # newest NON-degraded frame (vision/evidence source)
         self._latest_jpeg: Optional[bytes] = None
         self._latest_jpeg_seq = -1
         self.video_count = 0
+        self.degraded_count = 0
         self.audio_count = 0
         self.last_video_ts = 0.0
         self.last_audio_ts = 0.0
@@ -154,6 +158,11 @@ class MediaHub:
     def publish_video(self, frame: VideoFrame) -> None:
         with self._lock:
             self._latest = frame
+            # getattr: tests/tools publish duck-typed frames without the flag
+            if getattr(frame, "degraded", False):
+                self.degraded_count += 1
+            else:
+                self._latest_good = frame
             self.video_count += 1
             self.last_video_ts = frame.wall_ts
             subs = list(self._vsubs)
@@ -180,8 +189,10 @@ class MediaHub:
             return self._latest
 
     def latest_video_jpeg(self, max_w: int = 640, quality: int = 70) -> Optional[bytes]:
+        """Newest GOOD frame as JPEG — degraded (corrupt-decode) frames are skipped so captioning, the UI and
+        motion evidence never consume grey garbage; they see the last clean frame (and its honest age)."""
         with self._lock:
-            f = self._latest
+            f = self._latest_good
             if f is None:
                 return None
             if f.seq == self._latest_jpeg_seq and self._latest_jpeg is not None:
@@ -193,19 +204,20 @@ class MediaHub:
         return jpeg
 
     def latest_sample(self, max_w: int = 960, quality: int = 75) -> FrameSample:
-        """Atomic newest-frame sample for motion evidence. Captures ONE `VideoFrame` reference under the lock,
-        then encodes THAT exact frame and reports ITS seq + monotonic wall_ts together — never a separate
-        metadata read that could race the encode. Reuses the JPEG cache when the newest frame is unchanged."""
+        """Atomic newest-GOOD-frame sample for motion evidence. Captures ONE `VideoFrame` reference under the
+        lock, then encodes THAT exact frame and reports ITS seq + monotonic wall_ts together — never a separate
+        metadata read that could race the encode. Degraded frames are excluded: the sample's age honestly grows
+        during a corruption episode, which is exactly what the stale-video guard should see."""
         with self._lock:
-            f = self._latest
+            f = self._latest_good
             cached = self._latest_jpeg if (f is not None and f.seq == self._latest_jpeg_seq) else None
         if f is None:
             return FrameSample(jpeg=None, seq=None, wall_ts=0.0, age=0.0, valid=False, error="no_frame_yet")
         jpeg = cached if cached is not None else f.to_jpeg(quality=quality, max_w=max_w)
         if cached is None and jpeg is not None:
             with self._lock:
-                # only update the cache if the newest frame is still the one we just encoded
-                if self._latest is f:
+                # only update the cache if the newest good frame is still the one we just encoded
+                if self._latest_good is f:
                     self._latest_jpeg = jpeg
                     self._latest_jpeg_seq = f.seq
         age = max(0.0, time.monotonic() - (f.wall_ts or time.monotonic()))
@@ -215,5 +227,6 @@ class MediaHub:
     def stats(self) -> dict:
         with self._lock:
             return {"video_count": self.video_count, "audio_count": self.audio_count,
+                    "degraded_count": self.degraded_count,
                     "last_video_ts": self.last_video_ts, "last_audio_ts": self.last_audio_ts,
                     "video_subs": len(self._vsubs), "audio_subs": len(self._asubs)}

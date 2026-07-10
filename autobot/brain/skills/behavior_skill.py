@@ -19,7 +19,12 @@ class BehaviorSkill(Skill):
     def system_prompt_fragment(self, ctx: SkillContext) -> str:
         return ("BEHAVIOR CONTROLS: obey spoken requests about what to do. To start roaming/exploring call "
                 "`set_mode('explore')`; to just watch from here call `stay`; to go to someone call "
-                "`come_here`; to go charge call `dock`; to stop call `stop`; to hush call `be_quiet`.")
+                "`come_here`; to go charge call `dock`; to stop call `stop`; to hush call `be_quiet`. "
+                "ONLY call `stay`/`stop` when the words were clearly directed AT YOU (your name, or someone "
+                "looking at you giving an order) — overheard talk between people or to a pet is NOT a command; "
+                "in doubt, keep doing what you were doing. "
+                "When asked to FIND or LOOK FOR something (a cat, a person, an object), also call "
+                "`set_vision_focus` with it so your eyes actively watch for it while you move.")
 
     def tools(self, ctx: SkillContext) -> list[ToolDef]:
         return [
@@ -50,6 +55,11 @@ class BehaviorSkill(Skill):
                 changes["autonomy"] = "auto"   # actually act on it (per the spoken-owner policy)
             if mode == "command" and a.get("directive"):
                 changes["directive"] = str(a.get("directive"))
+            elif mode != "command":
+                # Leaving command mode retires the old directive. A stale persisted directive silently
+                # disabled the deterministic roam navigator (it defers to the cortex whenever a directive
+                # exists) long after the order was done.
+                changes["directive"] = ""
             ctx.settings.update(**changes)
             if mode == "explore":
                 ctx.behavior.set_voice_intent("explore", seconds=240.0)
@@ -57,12 +67,18 @@ class BehaviorSkill(Skill):
                 ctx.behavior.set_voice_intent("pursue", seconds=120.0, detail=str(a.get("directive", "")))
             else:
                 ctx.behavior.clear_voice_intent()
+            # Being told to go do something IS "told to move again": clear a leftover HOLD so the fresh
+            # order isn't refused by a breaker tripped during the previous (now superseded) behavior.
+            if mode in ("explore", "command") and getattr(ctx, "executor", None) is not None:
+                ctx.executor.reset_breaker()
             return {"ok": True, "mode": mode}
         return h
 
     def _make_stay(self, ctx: SkillContext):
         async def h(a: dict) -> dict:
-            ctx.behavior.set_voice_intent("stopped", seconds=3600.0)
+            # 10 min, not an hour: the cortex calls this on soft cues from OVERHEARD chatter ("no", "settle
+            # down") — an hour-long park wedged roaming. A new order (set_mode/come_here/voice) clears it early.
+            ctx.behavior.set_voice_intent("stopped", seconds=600.0)
             try:
                 await ctx.link.stop()
             except Exception:  # noqa: BLE001
@@ -75,6 +91,8 @@ class BehaviorSkill(Skill):
             directive = "Come to the person you're talking with: find them, drive over, stay near."
             ctx.settings.update(mode="command", directive=directive, autonomy="auto")
             ctx.behavior.set_voice_intent("pursue", seconds=120.0, detail=directive)
+            if getattr(ctx, "executor", None) is not None:
+                ctx.executor.reset_breaker()
             return {"ok": True, "coming": True}
         return h
 

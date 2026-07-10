@@ -105,6 +105,44 @@ async def test_preempt_yields_cancelled_not_failed():
     assert a.state == State.CANCELLED
 
 
+async def test_policy_blocks_do_not_feed_the_breaker():
+    # A "blocked: ..." refusal (autonomy off / behavior scope hold / clamp) means NO physical attempt was
+    # made — it must never trip HOLD. (July 9 wedge regression: behavior-hold windows fed the breaker,
+    # exhausted the auto-release budget, and the robot sat frozen even after being told to move.)
+    ex = _ex(MockRobotLink(), hold_threshold=2)
+    for _ in range(4):
+        a = await ex.run_drive(0.5, 0.0, 0.3, settings=settings(autonomy="manual"), source="ai")
+        assert a.state == State.FAILED and a.reason.startswith("blocked:")
+    assert not ex.in_hold() and ex._nonprogress == 0
+
+
+async def test_stale_video_guard_does_not_feed_the_breaker():
+    # The pre-execution stale-video refusal is also not an attempt; the stall watchdog owns that failure mode.
+    class _StaleLink(MockRobotLink):
+        async def snapshot_sample(self):
+            fs = await super().snapshot_sample()
+            fs.age = 99.0                      # every 'before' frame reads far too old
+            return fs
+    ex = _ex(_StaleLink(), hold_threshold=2)
+    for _ in range(3):
+        a = await ex.run_drive(0.5, 0.0, 0.3, settings=_auto(), source="ai")
+        assert a.state == State.UNKNOWN and a.reason.startswith("video stale/missing")
+    assert not ex.in_hold() and ex._nonprogress == 0
+
+
+async def test_reflex_preempt_does_not_feed_the_breaker():
+    # A reflex/loom soft stop cancels the in-flight move; CANCELLED must NOT count as non-progress —
+    # repeated reflex barge-ins alone can never trip the circuit breaker (June 28 wedge regression).
+    ex = _ex(MockRobotLink(), evidence_timeout=1.0, settle=0.3, hold_threshold=2)
+    for _ in range(3):
+        task = asyncio.create_task(ex.run_drive(0.5, 0.0, 0.3, settings=_auto(), source="ai"))
+        await asyncio.sleep(0.05)
+        await ex.preempt("visual looming reflex")
+        a = await task
+        assert a.state == State.CANCELLED
+    assert not ex.in_hold() and ex._nonprogress == 0
+
+
 async def test_recovery_is_a_child_action():
     ex = _ex(MockRobotLink())
     parent = await ex.run_drive(0.5, 0.0, 0.3, settings=_auto(), source="ai")
@@ -159,6 +197,53 @@ async def test_reset_breaker_resumes():
     assert ex.in_hold()
     ex.reset_breaker()
     assert ex.in_hold() is False
+
+
+async def _enter_hold(ex):
+    # Fresh tick per cycle (as the agent does) so the per-tick rate limit can't refuse these drives —
+    # policy refusals ("blocked: ...") intentionally no longer count toward HOLD.
+    ex.safety.begin_tick()
+    await ex.run_drive(0.5, 0.0, 0.3, settings=_auto(), source="ai")
+    await ex.run_drive(0.5, 0.0, 0.3, settings=_auto(), source="ai")
+    assert ex._hold is True
+
+
+async def test_hold_auto_releases_after_cooldown():
+    # Bounded auto-recovery: a HOLD self-clears after the release cooldown (full autonomy must not freeze
+    # forever on a transient), and the retried move still passes every downstream guard.
+    link = MockRobotLink()
+    await link.snapshot_sample(); link._freeze_seq = True
+    ex = _ex(link, hold_release_s=0.1, hold_release_max=3)
+    await _enter_hold(ex)
+    assert ex.in_hold() is True          # cooldown not yet elapsed
+    await asyncio.sleep(0.15)
+    assert ex.in_hold() is False         # auto-released
+    assert ex._nonprogress == 0
+
+
+async def test_hold_auto_release_budget_exhausts_then_stays_held():
+    # A genuinely stuck robot burns the release budget quickly and then STAYS held (no endless grinding).
+    link = MockRobotLink()
+    await link.snapshot_sample(); link._freeze_seq = True
+    ex = _ex(link, hold_release_s=0.05, hold_release_max=2)
+    for should_release in (True, True, False):
+        await _enter_hold(ex)
+        await asyncio.sleep(0.08)
+        assert ex.in_hold() is (not should_release)
+        if not should_release:
+            break
+    assert ex.in_hold() is True          # exhausted: operator (or a confirmed move) required
+    ex.reset_breaker()                   # manual reset still works
+    assert ex.in_hold() is False
+
+
+async def test_hold_auto_release_disabled_when_zero():
+    link = MockRobotLink()
+    await link.snapshot_sample(); link._freeze_seq = True
+    ex = _ex(link, hold_release_s=0)     # 0 disables: old operator-only behavior
+    await _enter_hold(ex)
+    await asyncio.sleep(0.1)
+    assert ex.in_hold() is True
 
 
 def test_moved_result_resets_breaker():

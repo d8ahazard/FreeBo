@@ -23,7 +23,9 @@ effective_enabled, generation, ts`.
   faculty restores to its own requested toggle. Autonomy stays manual. Circuit-breaker HOLD is left intact
   (it has its own reset). Voice RESUME is intentionally absent — listening is disabled while stopped.
 - **Master inhibit vs E-STOP latch vs HOLD**: the latch is the motion-specific part of a STOP; the master
-  inhibit covers ALL faculties; HOLD (circuit breaker) is an orthogonal motion pause with its own reset.
+  inhibit covers ALL faculties; HOLD (circuit breaker) is an orthogonal motion pause with its own reset — plus
+  a bounded time-based auto-release (`AUTOBOT_HOLD_RELEASE_S`/`_MAX`, see docs/MOTION.md) so a transient
+  non-progress streak cannot freeze full autonomy forever; the budget-exhausted case still requires a human.
 
 ## 3. Control generation + sidecar reconciliation
 The SafetyFloor owns the authoritative generation (bumped once per STOP). Drives are stamped with the current

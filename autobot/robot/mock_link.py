@@ -148,6 +148,12 @@ class MockRobotLink(RobotLink):
         print(f"[mock] connection {state}", flush=True)
         return {"ok": True, "paused": self.state["paused"]}
 
+    async def restart_video(self) -> dict[str, Any]:
+        """Stall-recovery bounce: unfreeze the mock stream (tests set `_freeze_seq=True` to simulate a stall)."""
+        self._freeze_seq = False
+        print("[mock] restart_video", flush=True)
+        return {"ok": True, "restarted": True}
+
     async def say_audio(self, g711: bytes, codec: str = "mulaw") -> dict[str, Any]:
         self.state["tx_audio"] += 1
         print(f"[mock] say_audio bytes={len(g711)} codec={codec}", flush=True)

@@ -149,7 +149,9 @@ class BehaviorController:
                          "person you're talking with centered — do not drive around."),
             "return": ("RIGHT NOW: Head home — `dock` / go to your charger. Drive gently toward it and verify."),
             "stopped": ("RIGHT NOW: HOLD STILL — you were told to stop moving. Do not drive at all until asked "
-                        "to move again. You may still look and talk."),
+                        "to move again. You may still look and talk. If someone NOW asks you to move, explore, "
+                        "or go do something, call `set_mode` (explore, or command with their directive) — that "
+                        "clears this hold and lets you move again."),
             "resting": ("RIGHT NOW: You are charging/docked/resting — do not drive. Just observe or chat."),
             "asleep": "RIGHT NOW: You are asleep.",
         }

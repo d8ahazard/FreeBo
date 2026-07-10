@@ -123,7 +123,8 @@ class VisualSlam:
 
     def _on_frame(self, frame) -> None:
         # cheap: just enqueue (drop-oldest via deque maxlen). Heavy work happens on the worker.
-        if frame.bgr is None:
+        # degraded (corrupt-decode) frames would wreck feature tracking — skip them.
+        if frame.bgr is None or getattr(frame, "degraded", False):
             return
         with self._cv:
             self._q.append(frame)

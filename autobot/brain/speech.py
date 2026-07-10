@@ -17,8 +17,29 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import re
 import time
 from typing import Awaitable, Callable, Optional
+
+# Sentence-streaming knobs: long replies are split at sentence boundaries and queued chunk-by-chunk on the
+# publish track, so the robot starts talking after the FIRST sentence renders instead of the whole reply.
+_MIN_CHUNK_CHARS = 40    # merge tiny fragments ("Yes.") into their neighbor — one clip per breath, not word
+_MAX_CHUNKS = 8          # sanity cap; anything longer streams as bigger chunks
+
+
+def split_sentences(text: str) -> list[str]:
+    """Split a reply into speakable chunks at sentence boundaries (merging short fragments). A single-sentence
+    reply returns [text] — the streaming path then behaves exactly like the old whole-utterance path."""
+    parts = [p.strip() for p in re.split(r"(?<=[.!?…])\s+", (text or "").strip()) if p.strip()]
+    if len(parts) <= 1:
+        return parts or []
+    chunks: list[str] = []
+    for p in parts:
+        if chunks and (len(chunks[-1]) < _MIN_CHUNK_CHARS or len(chunks) >= _MAX_CHUNKS):
+            chunks[-1] = f"{chunks[-1]} {p}"
+        else:
+            chunks.append(p)
+    return chunks
 
 
 class SpeechService:
@@ -127,9 +148,15 @@ class SpeechService:
             try:
                 pub = getattr(self.link, "publish_speech", None)
                 if callable(pub):
+                    # Sentence streaming: render + publish the FIRST chunk immediately (time-to-first-word =
+                    # one sentence of synthesis), then render each further chunk while the previous one plays
+                    # and queue it behind on the publish track. Synthesis runs off the event loop — Piper/
+                    # ffmpeg subprocess work must never stall the brain.
+                    chunks = split_sentences(text) or [text]
                     _t = time.perf_counter()
-                    self._obs("render_started", "speech", corr=corr, detail={"engine": "wav/" + s.tts_engine})
-                    wav = tts.render_wav(text)
+                    self._obs("render_started", "speech", corr=corr,
+                              detail={"engine": "wav/" + s.tts_engine, "chunks": len(chunks)})
+                    wav = await asyncio.to_thread(tts.render_wav, chunks[0])
                     if not wav:
                         self._obs("render_failed", "speech", corr=corr, outcome="failed", reason="empty render")
                         return self._as_dict(await self.link.say_text(text))
@@ -138,6 +165,8 @@ class SpeechService:
                               latency_ms=(time.perf_counter() - _t) * 1000.0,
                               detail={"audio_bytes": len(wav), "duration_s": round(dur, 3)})
                     cancellable = getattr(self.link, "cancel_playback", None) is not None
+                    # The gate covers the FULL reply text (self-echo rejection matches any chunk); the window
+                    # starts at the first chunk's duration and is extended as further chunks queue.
                     gen = audio_state.begin_playback(text, dur)   # gate ON + new generation
                     self._gen = gen
                     self._obs("publish_started", "speech", corr=corr)
@@ -153,21 +182,49 @@ class SpeechService:
                         self._obs("publish_failed", "speech", corr=corr, outcome="failed", reason=why)
                         return {"ok": False, "error": why}
                     self.active_playback_id = pid
+                    pids = [pid]
                     if cancellable:
                         cancel = getattr(self.link, "cancel_playback")
-                        audio_state.set_canceller(gen, lambda pid=pid, cancel=cancel: cancel(pid))
+                        # One canceller for the whole streamed reply: a barge-in flushes EVERY queued chunk.
+                        audio_state.set_canceller(
+                            gen, lambda pids=pids, cancel=cancel: [cancel(p) for p in list(pids)])
                     self._obs("publish_completed", "speech", corr=corr, outcome="ok", detail={"playback_id": pid})
                     self._obs("playback_started", "speech", corr=f"speech-pid-{pid}", outcome="ok",
                               detail={"playback_id": pid, "duration_s": round(dur, 3), "char_count": len(text)})
-                    await self._emit({"type": "speech", "text": text, "b64": base64.b64encode(wav).decode(),
+                    total, stream_t0 = dur, time.perf_counter()
+                    for chunk in chunks[1:]:
+                        # Abort the un-spoken remainder on barge-in / preemption (gate cleared or superseded).
+                        if audio_state.current_generation() != gen or not audio_state.is_speaking():
+                            self._obs("stream_aborted", "speech", corr=corr, outcome="cancelled",
+                                      reason="gate cleared mid-stream")
+                            break
+                        cwav = await asyncio.to_thread(tts.render_wav, chunk)
+                        if not cwav:
+                            break
+                        if audio_state.current_generation() != gen or not audio_state.is_speaking():
+                            break
+                        cres = await pub(cwav)
+                        if isinstance(cres, dict) and cres.get("ok") is False:
+                            break
+                        cpid = cres.get("playback_id") if isinstance(cres, dict) else None
+                        if cpid is not None:
+                            pids.append(cpid)             # the shared canceller list — mutate, don't rebind
+                            self.active_playback_id = cpid
+                        cdur = audio_state.wav_duration_s(cwav)
+                        audio_state.extend_playback(gen, cdur)
+                        total += cdur
+                    await self._emit({"type": "speech", "text": text,
+                                      "b64": base64.b64encode(wav).decode() if len(chunks) == 1 else "",
                                       "sr": 0, "ts": time.time()})
-                    self._schedule_clear(gen, pid, dur)
+                    # Completion timer: total queued audio minus the time already spent streaming/rendering.
+                    remaining = max(0.0, total - (time.perf_counter() - stream_t0))
+                    self._schedule_clear(gen, self.active_playback_id, remaining)
                     return self._as_dict(res)
                 if self.link.prefers_text_tts():
                     return self._as_dict(await self.link.say_text(text))
                 _t = time.perf_counter()
                 self._obs("render_started", "speech", corr=corr, detail={"engine": "mulaw"})
-                g711 = tts.render_mulaw(text)
+                g711 = await asyncio.to_thread(tts.render_mulaw, text)
                 if not g711:
                     self._obs("render_failed", "speech", corr=corr, outcome="failed", reason="empty render")
                     return self._as_dict(await self.link.say_text(text))
