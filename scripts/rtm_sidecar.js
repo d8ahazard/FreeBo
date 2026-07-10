@@ -320,6 +320,7 @@ function startControlCadence() {
   // effect: NEVER send it while latched (prefer safety-preserving avoidance while stopped). It is sent only when
   // unlatched (the brain has its own camera motion-confirm + the robot keeps fall-arrest), like the EBO app.
   if (sess && sess.ebo_id) sendRtm(RTM_LOGIN, { userId: sess.ebo_id });
+  sendRtm(RTM_SUBSCRIBE, {});   // requests 101026 status + 101028 settings (incl. lowBatteryPercentage)
   if (!latched) sendRtm(RTM_AVOID, { avoidobstacle: false });
   timers.push(setInterval(() => sendRtm(RTM_KEEPALIVE, { state: 0 }), 2000));
   let claims = 0;
@@ -490,6 +491,11 @@ async function handle(c) {
       return acked(c, RTM_MOVE_MODE, { moveMode: c.mode | 0 }); }
     case "move_speed": { const e = effectOk(c); if (e) { result(c, { sent_to_agora: false, error: e }); return; }
       return acked(c, RTM_MOVE_MODE, { moveSpeed: c.speed | 0 }); }
+    case "battery_threshold": { const e = effectOk(c); if (e) { result(c, { sent_to_agora: false, error: e }); return; }
+      const pct = Math.max(0, Math.min(60, c.percentage | 0));
+      const ok = await acked(c, RTM_MOVE_MODE, { lowBatteryPercentage: pct });
+      if (ok) await sendRtm(RTM_SUBSCRIBE, {});   // force a fresh 101028 read-back
+      return ok; }
     case "release": {
       // agent_next_2 §4.3/§7: relinquishing control hands the robot to its OWN autonomy — a safety-weakening
       // effect. REFUSED while latched/mid-STOP (effectOk). Correlated result so the caller can observe it.

@@ -146,6 +146,7 @@ class ActionExecutor:
         self.execution_grace = execution_grace
         self.stop_timeout = stop_timeout
         self._active: Optional[Action] = None
+        self.motion_guard: Optional[Callable[[str], str]] = None
         self._lock = asyncio.Lock()
         self._ids = itertools.count(1)
         # Circuit breaker: after `hold_threshold` consecutive failed/unknown/stuck/blocked attempts (incl.
@@ -327,6 +328,11 @@ class ActionExecutor:
             t0 = time.perf_counter()
             try:
                 await self._emit({"type": "action", **a.to_dict(), "ts": time.time()})
+                if source in ("ai", "recovery") and self.motion_guard is not None:
+                    blocked = self.motion_guard(source)
+                    if blocked:
+                        await self._set_state(a, State.FAILED, f"blocked: {blocked}")
+                        return a
                 # Circuit breaker: while in HOLD, refuse motion until a manual reset / fresh authorization /
                 # the bounded auto-release (in_hold applies it). (Recovery sources do NOT bypass HOLD —
                 # UNKNOWN/stuck must not escalate into more motion.)

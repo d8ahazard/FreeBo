@@ -75,12 +75,13 @@ class VlmClient:
     async def decide(self, *, frames_b64: Optional[list[str]] = None, mode: str = "explore",
                      heard: str = "", language: str = "en", describe: bool = False,
                      persona: str = "", robot_name: str = "FreeBo", directive: str = "",
-                     style: str = "") -> dict:
+                     style: str = "", heard_contextual: bool = False) -> dict:
         """`style` is the personality preset's STYLE block (HOW the robot talks) — without it the VLM path
         answers out of character while the cortex path stays in character."""
         payload = {"frames_b64": frames_b64 or [], "mode": mode, "heard": heard,
                    "language": language, "describe": describe, "persona": persona,
-                   "robot_name": robot_name, "directive": directive, "style": style}
+                   "robot_name": robot_name, "directive": directive, "style": style,
+                   "heard_contextual": heard_contextual}
         try:
             async with httpx.AsyncClient(timeout=self.timeout) as c:
                 r = await c.post(self.base_url + "/vlm/decide", json=payload)

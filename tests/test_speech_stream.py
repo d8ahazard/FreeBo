@@ -26,6 +26,13 @@ def _wav(seconds: float = 0.2, rate: int = 16000) -> bytes:
     return buf.getvalue()
 
 
+def test_pcma_packets_are_always_exact_20ms_frames():
+    from autobot.robot.agora_native import AgoraNativeReceiver
+    frames = AgoraNativeReceiver._encode_g711_alaw(_wav(0.205))
+    assert frames
+    assert all(len(frame) == 160 for frame in frames)
+
+
 class _StreamLink:
     def __init__(self):
         self.published: list[bytes] = []

@@ -6,12 +6,47 @@ fake clock (no MediaHub, no worker thread, no whisper), so they exercise segment
 from __future__ import annotations
 
 import types
+import time
 
 import pytest
 
 import autobot.brain.audio_sink as asink
 from autobot.brain.audio_sink import AudioSink, _is_hallucination
 from autobot.robot.media_hub import MediaHub
+
+
+async def test_air2_mic_keepalive_does_not_depend_on_talk_toggle():
+    from autobot.robot.air2_native_link import Air2NativeLink
+
+    calls = []
+
+    class _Hub:
+        def stats(self):
+            return {"audio_count": 1}
+
+    class _Receiver:
+        def ensure_publishing(self):
+            calls.append("publish")
+
+    link = Air2NativeLink.__new__(Air2NativeLink)
+    link._paused = False
+    link._connected = lambda: True
+    link._native_talk = False
+    link.hub = _Hub()
+    link.receiver = _Receiver()
+    link._last_audio_seen = 0
+    link._audio_stall_checks = 0
+    link._audio_req_ts = 0.0
+    link._audio_rejoin_ts = 0.0
+    link._audio_started_ts = time.monotonic()
+    link._audio_recovery = "starting"
+
+    async def open_call_mode(force=False):
+        calls.append(("open", force))
+
+    link._open_call_mode = open_call_mode
+    await link._maybe_enable_audio()
+    assert "publish" in calls
 
 
 class _Clock:

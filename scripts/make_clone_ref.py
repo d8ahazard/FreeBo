@@ -70,9 +70,10 @@ def cmd_transcribe(args) -> int:
         from faster_whisper import WhisperModel
     except ImportError:
         _die("faster-whisper not installed in this Python (pip install faster-whisper)")
-    print(f"[transcribe] {src} (base.en, CPU int8) ...")
-    model = WhisperModel("base.en", device="cpu", compute_type="int8")
-    segments, _info = model.transcribe(str(src), vad_filter=True)
+    model_name = "base.en" if args.language == "en" else "base"
+    print(f"[transcribe] {src} ({model_name}, {args.language}, CPU int8) ...")
+    model = WhisperModel(model_name, device="cpu", compute_type="int8")
+    segments, _info = model.transcribe(str(src), language=args.language, vad_filter=True)
     for seg in segments:
         print(f"{seg.start:7.1f} - {seg.end:7.1f}  {seg.text.strip()}", flush=True)
     print("\nPick windows of CONTINUOUS solo speech (no music/second voice), then:\n"
@@ -153,6 +154,7 @@ def main() -> int:
 
     t = sub.add_parser("transcribe", help="print Whisper segments with timestamps for window picking")
     t.add_argument("source", help="YouTube id/URL or local audio/video file")
+    t.add_argument("--language", default="en", help="speech language code (multilingual Whisper when not en)")
     t.set_defaults(fn=cmd_transcribe)
 
     c = sub.add_parser("cut", help="cut windows into a cleaned ref.wav (or refN.wav with --extra)")

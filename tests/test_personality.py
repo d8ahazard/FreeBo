@@ -164,6 +164,19 @@ def test_tool_exclusions_keep_undock_while_docked_and_healthy(tmp_path):
     assert "undock" in excl                        # low battery -> no way off the charger
 
 
+def test_dock_mode_hard_blocks_ai_motion_tools_until_override(tmp_path):
+    brain, s, _link, _ev = _mk_brain(tmp_path)
+    snap = s.snapshot()
+    brain.dock_mode = True
+    brain.dock_override_until = 0.0
+    assert brain._motion_allowed(snap, resting=False) is False
+    assert brain._tool_exclusions(snap, resting=False) >= {"drive", "dock", "undock"}
+    assert brain.executor.motion_guard("ai")
+    brain.grant_dock_override(30)
+    assert brain._motion_allowed(snap, resting=False) is True
+    assert brain.executor.motion_guard("ai") == ""
+
+
 def test_undock_threshold_env_override(tmp_path, monkeypatch):
     brain, s, _link, _ev = _mk_brain(tmp_path)
     snap = s.snapshot()
@@ -239,6 +252,29 @@ async def test_greet_respects_talk_gate(tmp_path):
     await brain._apply_command("GREET", "hello robot", s.snapshot())
     assert spoken == []                            # silent, but still turns conversational
     assert s.mode == "conversational"
+
+
+async def test_conversation_followup_bypasses_name_gate_only_inside_window(tmp_path):
+    brain, s, _link, _ev = _mk_brain(tmp_path)
+    s.update(mode="conversational", require_name=True)
+    brain._conversation_until = time.monotonic() + 30
+    brain.feed_speech("what did you see in the kitchen?", "someone nearby", addressed=False)
+    line = brain._heard_line(s.snapshot())
+    assert line and "CONVERSATION CANDIDATE" in line
+    brain._conversation_until = time.monotonic() - 1
+    assert brain._heard_line(s.snapshot()) is None
+
+
+def test_bargein_ordinary_speech_only_enters_active_conversation(tmp_path):
+    brain, s, _link, _ev = _mk_brain(tmp_path)
+    s.update(mode="conversational", require_name=True)
+    brain._conversation_until = time.monotonic() + 30
+    brain.handle_bargein_utterance("can I interrupt for a second?")
+    assert brain.ctx.heard["text"] == "can I interrupt for a second?"
+    brain.ctx.heard.clear()
+    brain._conversation_until = time.monotonic() - 1
+    brain.handle_bargein_utterance("unrelated room speech")
+    assert not brain.ctx.heard
 
 
 async def test_follow_sets_command_mode_directive_and_focus(tmp_path):

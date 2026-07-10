@@ -98,10 +98,15 @@ mode/roam/home/come-here/follow/personality are gated to the owner (via `identit
 obedience is on. The mechanical floor is unchanged: `max_speed`, the deadman, estop, the talk toggle default, and the
 scope clamp still bound everything the AI can do.
 
-**Charge breakout** (`agent._break_from_dock`): a user command may pull the robot off the charger, but only
-when the battery is above `max(autodock_pct + 10, 25)`%% (`AUTOBOT_MIN_UNDOCK_PCT` overrides) — below that
-the command is refused and the robot stays docked. The undock itself is the ordinary ticketed link action:
-a master STOP/latch still refuses it, and everything after it hits the normal floor.
+**Dock ownership:** `dock_mode` hard-blocks AI/recovery motion in both tool exposure and `ActionExecutor`
+while onboard docking owns the controller. It does not disable camera, microphone, reasoning, or speech.
+An ordinary model-issued undock is refused below `max(autodock_pct + 10, 25)`%%, but an explicit spoken/UI
+movement can obtain a bounded 60-second ownership lease. That lease only changes who owns control: the
+undock/motion remains ticketed and speed/duration/deadman/calibration/freshness/STOP gates are unchanged.
+When the lease expires, a still-low robot releases control to onboard docking again.
+
+Changing `autodock_pct` sends a typed, admitted `battery_threshold` effect to Air 2 firmware and requires a
+101028 read-back before reporting `synced`; failure leaves the app threshold active and visibly degraded.
 
 ## Closed-loop motion confirmation (`confirm_motion`)
 

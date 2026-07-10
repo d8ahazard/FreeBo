@@ -368,7 +368,7 @@ def _turn():
 
 def decide(frames_b64, mode: str = "explore", heard: str = "", language: str = "en",
            describe: bool = False, persona: str = "", robot_name: str = "FreeBo", directive: str = "",
-           style: str = "") -> dict:
+           style: str = "", heard_contextual: bool = False) -> dict:
     load_model()
     if not frames_b64:
         return {"ok": True, "text": "", "action": "none", "eyes": "curious", "blind": True}
@@ -381,8 +381,10 @@ def decide(frames_b64, mode: str = "explore", heard: str = "", language: str = "
 
     # Heard speech: reply in-character (a real conversational answer that reasons about the scene if relevant).
     if heard:
+        relevance = ("This may be ambient speech. If it is not plausibly a continuation of your current "
+                     "conversation or directed at you, reply with exactly IGNORE. " if heard_contextual else "")
         reply = _gen(img, f"You are {robot_name}, {persona}.{style_txt}\nYou can see the scene above. "
-                          f"Someone said to you: \"{heard}\". Reply in ONE short, natural, in-character "
+                          f"Someone said: \"{heard}\". {relevance}Reply in ONE short, natural, in-character "
                           f"spoken sentence.", 80)
         return {"ok": True, "text": reply.strip().strip('"'), "action": "none", "eyes": "happy", "spoke": True}
 
@@ -585,7 +587,7 @@ def _build_app():
                                       body.get("heard", ""), body.get("language", "en"),
                                       bool(body.get("describe", False)), body.get("persona", ""),
                                       body.get("robot_name", "FreeBo"), body.get("directive", ""),
-                                      body.get("style", ""))
+                                      body.get("style", ""), bool(body.get("heard_contextual", False)))
         return JSONResponse(res)
 
     return Starlette(routes=[

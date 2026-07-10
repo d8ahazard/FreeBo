@@ -102,6 +102,9 @@ uses (`/api/state`, `/api/control`, `/api/estop`, `/api/tick`, `/api/snapshot.jp
 Air 2 native link specifics: `dock` == `dock_release` == `go_home` (dock + RELEASE controller ownership so
 the robot's onboard return-to-charger runs — a plain dock under our keepalive never completes); `undock` is a
 ticketed short forward pulse (~0.6 s, self-zeroing at the sidecar). See docs/NATIVE_AIR2.md.
+The typed `battery_threshold` sidecar command sends RTM 103011
+`{"lowBatteryPercentage": <0..60>}` under an admitted `battery_threshold` effect ticket; synchronization is
+only considered complete after inbound settings id 101028 reports the same value.
 
 ## Eye animations (bonus feature + discovery)
 

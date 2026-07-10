@@ -50,6 +50,7 @@ class ReasonCancelled(Exception):
 
 MAX_TOOL_ROUNDS = 3      # model<->tool rounds allowed within a single reason cycle
 HEARD_TTL = 15.0         # ignore heard speech older than this (s)
+CONVERSATION_TTL = float(os.environ.get("AUTOBOT_CONVERSATION_TTL", "45"))
 CAPTION_PERIOD = float(os.environ.get("AUTOBOT_CAPTION_SECONDS", "2.0"))  # background scene perception cadence (s)
 PERCEIVE_PERIOD = 1.0    # how often the perceiver refreshes telemetry + frame (s)
 # Video-stall watchdog: if the frame sequence hasn't changed for this long while awake with video wanted,
@@ -203,8 +204,10 @@ class AgentBrain:
         # the recharge-resume manager or a manual takeover. In-memory only (a restart re-triggers autodock).
         self.dock_mode = False
         self.dock_mode_since = 0.0   # monotonic; lets the autodock manager spot a wedged/abandoned dock park
+        self.dock_override_until = 0.0
         self._loop: asyncio.AbstractEventLoop | None = None
         self._last_spoken = ""       # last line we said aloud (for the SPEAK_UP "say that again" command)
+        self._conversation_until = 0.0  # follow-up turns may omit the wake name while this window is active
         # Personality event barks (bump/stuck/undock/low_battery): deterministic one-liners spoken without an
         # LLM round-trip, rate-limited so a wall-grinding session doesn't chain-swear. Same _speak path as
         # everything else -> talk toggle + quiet gating still apply.
@@ -216,6 +219,9 @@ class AgentBrain:
         # frame => UNKNOWN, never a false 'stuck'). Replaces the old dual confirm (locomotion immediate +
         # MotionConfirmer next-cycle). See autobot/brain/action_executor.py.
         self.executor = ActionExecutor(link, self.safety, emit=emit, metrics=self.metrics)
+        self.executor.motion_guard = lambda source: (
+            "docking (control released to robot)" if self.dock_mode
+            and time.monotonic() >= self.dock_override_until else "")
         self.ctx.executor = self.executor
         self.ctx.emergency_stop = self.emergency_stop   # the STOP tool routes through the unified stop path
         self.ctx.enter_dock_mode = self.enter_dock_mode  # the dock tool parks AI motion for onboard docking
@@ -366,7 +372,8 @@ class AgentBrain:
         text = (text or "").strip()
         if not text:
             return
-        if self.settings.snapshot().asleep:
+        s_now = self.settings.snapshot()
+        if s_now.asleep:
             return   # go-dark: ignore all heard/typed speech until woken
         # agent_next_2 §6.5: MIC (non-addressed) input requires LIVE Listen permission before it mutates any
         # behavior/heard/transcript/queue state. The ONLY exception is a recognized critical STOP keyword (the
@@ -376,23 +383,31 @@ class AgentBrain:
             from . import audio_state
             if audio_state.is_speaking():
                 return   # echo gate: don't react to our own TTS bleeding into the mic
-            if not self.safety.check_listen(self.settings.snapshot()).effective_enabled:
-                if commands.match_spoken(text, self.settings.snapshot().robot_name) == "STOP" \
+            if not self.safety.check_listen(s_now).effective_enabled:
+                if commands.match_spoken(text, s_now.robot_name) == "STOP" \
                         and self._loop is not None:
                     with contextlib.suppress(Exception):
                         asyncio.run_coroutine_threadsafe(
                             self.emergency_stop("voice STOP", cancel_tts=True, master=True), self._loop)
                 return   # Listen not permitted: ignore everything else (no state mutation)
+        conversation_candidate = bool(
+            not addressed and s_now.mode == "conversational" and time.monotonic() < self._conversation_until)
         self.behavior.note_activity()   # someone interacted -> reset the idle-patrol timer
         self.ctx.heard.clear()
-        self.ctx.heard.update({"text": text, "ts": time.time(), "speaker": speaker, "addressed": addressed})
+        self.ctx.heard.update({"text": text, "ts": time.time(), "speaker": speaker, "addressed": addressed,
+                               "conversation_candidate": conversation_candidate})
         self.buffer.transcripts.append({"text": text, "speaker": speaker, "ts": time.time()})
+        if self._loop is not None:
+            with contextlib.suppress(Exception):
+                asyncio.run_coroutine_threadsafe(
+                    self.emit({"type": "heard", "text": text, "speaker": speaker,
+                               "conversation_candidate": conversation_candidate, "ts": time.time()}), self._loop)
         # Always-respected voice commands: a fast keyword match that preempts normal reasoning. Owner-gated
         # ones need the owner (or a dashboard/addressed message) when owner-only obedience is on.
         # Overheard mic speech uses the stricter matcher (name or short imperative) so ambient household
         # talk ("stay right there!" at the cat) can't trip a master STOP; typed input stays fully trusted.
-        intent = (commands.match(text, self.settings.snapshot().robot_name) if addressed
-                  else commands.match_spoken(text, self.settings.snapshot().robot_name))
+        intent = (commands.match(text, s_now.robot_name) if addressed
+                  else commands.match_spoken(text, s_now.robot_name))
         if intent:
             s = self.settings.snapshot()
             allowed = (intent in commands.ALWAYS) or addressed or self.identity.authority_active(s)
@@ -409,6 +424,13 @@ class AgentBrain:
                 return
         self._speech_pending.set()
         self._post("speech", {"addressed": addressed})
+
+    def handle_bargein_utterance(self, text: str) -> None:
+        """AudioSink thread callback for genuine non-echo speech over TTS. Only an active conversation accepts
+        an ordinary interruption; elsewhere the narrow STOP/QUIET path remains the only barge-in authority."""
+        s = self.settings.snapshot()
+        if s.mode == "conversational" and time.monotonic() < self._conversation_until:
+            self.feed_speech(text, "someone nearby", False)
 
     def handle_critical(self, intent: str) -> None:
         """Barge-in entry point, called from the AudioSink barge-in worker THREAD when a STOP/QUIET is heard
@@ -925,20 +947,20 @@ class AgentBrain:
     # Battery at/above this while charging/docked => the robot is free to leave the dock and roam. A fully
     # charged robot shouldn't be pinned in place by a charging/resting flag (the Air 2 also keeps reporting
     # charge=1 briefly after it rolls off the contacts). See _resting().
-    LEAVE_DOCK_BATTERY = 90
-
     def _resting(self, telemetry: dict) -> bool:
-        """Whether the robot should be treated as 'parked, don't drive'. True when charging/docked UNLESS the
-        battery is topped up (>LEAVE_DOCK_BATTERY%), in which case it's allowed to head out."""
+        """Whether the robot should be treated as parked. Charging blocks motion until configured resume_pct."""
         charging = bool(telemetry.get("resting")) or (telemetry.get("charge") == 1)
         if not charging:
             return False
         batt = telemetry.get("battery", -1)
-        if isinstance(batt, (int, float)) and batt > self.LEAVE_DOCK_BATTERY:
+        resume_pct = int(getattr(self.settings.snapshot(), "resume_pct", 90) or 101)
+        if isinstance(batt, (int, float)) and batt >= resume_pct:
             return False
         return True
 
     def _motion_allowed(self, s: Settings, resting: bool) -> bool:
+        if self.dock_mode and time.monotonic() >= self.dock_override_until:
+            return False
         if not (bool(s.allow_motion) and s.autonomy in ("assist", "auto") and not resting):
             return False
         # HOLD-on-stale-telemetry (Phase 0.8): if the telemetry plane has gone quiet (RTM source-update age
@@ -949,6 +971,8 @@ class AgentBrain:
         return True
 
     def _tool_exclusions(self, s: Settings, resting: bool) -> set[str]:
+        if self.dock_mode and time.monotonic() >= self.dock_override_until:
+            return set(self._MOTION_TOOLS)
         if not self._motion_allowed(s, resting):
             excl = set(self._MOTION_TOOLS)
             # Parked on the charger but otherwise free to move and battery is healthy: keep `undock`
@@ -1005,11 +1029,17 @@ class AgentBrain:
         if not text:
             return None
         addressed = bool(heard.get("addressed"))
-        if not addressed and s.require_name and (s.robot_name or "").lower() not in text.lower():
+        contextual = bool(heard.get("conversation_candidate")) and s.mode == "conversational" \
+            and time.monotonic() < self._conversation_until
+        if not addressed and not contextual and s.require_name and (s.robot_name or "").lower() not in text.lower():
             return None
         who = heard.get("speaker", "someone")
         if addressed:
             return f'You just heard {who} say: "{text}". Respond if appropriate.'
+        if contextual:
+            return (f'CONVERSATION CANDIDATE: {who} said: "{text}". Respond only if this is plausibly a '
+                    "continuation of your current exchange or clearly directed at you. If it is unrelated "
+                    "household speech, ignore it completely and do not call say.")
         # Overheard mic speech: make its uncertain provenance explicit so the cortex doesn't treat ambient
         # household chatter (people talking to each other / a pet) as orders directed at the robot.
         return (f'You OVERHEARD {who} say: "{text}". It may not be addressed to you — only treat it as a '
@@ -1671,6 +1701,7 @@ class AgentBrain:
         hl = self._heard_line(s)
         if hl:
             heard = str(self.ctx.heard.get("text", ""))
+        heard_contextual = bool(self.ctx.heard.get("conversation_candidate")) if heard else False
         # Describe (the slow ~3.5s scene sentence) only when spoken to, or every Nth roam cycle — otherwise do
         # fast nav so the robot keeps moving smoothly instead of pausing to narrate every step.
         self._vlm_cycle = getattr(self, "_vlm_cycle", 0) + 1
@@ -1683,8 +1714,11 @@ class AgentBrain:
             decision = await client.decide(frames_b64=frames, mode=getattr(s, "mode", "explore"),
                                            heard=heard, describe=describe, persona=s.persona,
                                            robot_name=s.robot_name, directive=s.directive,
-                                           style=personality.get(getattr(s, "personality", "")).style)
+                                           style=personality.get(getattr(s, "personality", "")).style,
+                                           heard_contextual=heard_contextual)
         spoken = (decision.get("text") or "").strip()
+        if spoken.upper() == "IGNORE":
+            spoken = ""
         action = (decision.get("action") or "none").lower()
         eyes = (decision.get("eyes") or "").lower()
         note = (decision.get("note") or "").strip()
@@ -1752,6 +1786,8 @@ class AgentBrain:
         # path is applied by the callers (e.g. _reason_vlm checks safety.check_say before calling).
         await self.speech.speak(text)
         self._last_spoken = self.speech.last_spoken or self._last_spoken
+        if self.settings.snapshot().mode == "conversational":
+            self._conversation_until = time.monotonic() + CONVERSATION_TTL
 
     async def _bark(self, event: str, s: Settings | None = None) -> None:
         """Speak a personality one-liner for a physical event (bump/stuck/undock/low_battery). Deterministic
@@ -2035,6 +2071,7 @@ class AgentBrain:
         return-to-charger. Speech/vision/reasoning keep running — only motion is parked."""
         self.dock_mode = True
         self.dock_mode_since = time.monotonic()
+        self.dock_override_until = 0.0
         with contextlib.suppress(Exception):
             await self.executor.preempt(f"dock mode ({why})")
         await self.emit({"type": "thought", "text": f"(dock mode — {why}; AI motion parked)", "ts": time.time()})
@@ -2042,6 +2079,10 @@ class AgentBrain:
     def exit_dock_mode(self) -> None:
         self.dock_mode = False
         self.dock_mode_since = 0.0
+
+    def grant_dock_override(self, seconds: float = 60.0) -> None:
+        """Bounded explicit-user lease. It never bypasses STOP, clamps, deadman, or effect admission."""
+        self.dock_override_until = time.monotonic() + max(1.0, min(float(seconds), 120.0))
 
     def _undock_low_threshold(self, s: Settings) -> int:
         """Battery %% below which a user command may NOT pull the robot off the charger ("provided it's not
@@ -2060,7 +2101,7 @@ class AgentBrain:
         batt = (self.buffer.telemetry or {}).get("battery", -1)
         return isinstance(batt, (int, float)) and 0 <= batt <= self._undock_low_threshold(s)
 
-    async def _break_from_dock(self, s: Settings, reason: str) -> dict:
+    async def _break_from_dock(self, s: Settings, reason: str, *, explicit: bool = False) -> dict:
         """A user command arrived while parked on the charger: leave the dock and comply — UNLESS the battery
         is low, in which case refuse (and say so). Returns {handled: False} when not docked at all (callers
         fall through to their normal path). Re-takes the controller (go_home released it), pulses off the
@@ -2069,7 +2110,7 @@ class AgentBrain:
         if not (self.dock_mode or self._resting(t)):
             return {"ok": True, "handled": False, "note": "not on the charger"}
         batt = t.get("battery", -1)
-        if self._battery_low_for_undock(s):
+        if self._battery_low_for_undock(s) and not explicit:
             thr = self._undock_low_threshold(s)
             await self.emit({"type": "thought",
                              "text": f"(staying on the charger — battery {int(batt)}% is below {thr}%)",
@@ -2077,6 +2118,8 @@ class AgentBrain:
             await self._bark("low_battery", s)
             return {"ok": False, "handled": True,
                     "error": f"battery {int(batt)}% too low to leave the charger (needs > {thr}%)"}
+        if explicit:
+            self.grant_dock_override()
         with contextlib.suppress(Exception):
             await self.link.connection("start")   # go_home released the controller; take it back
         try:
@@ -2123,6 +2166,7 @@ class AgentBrain:
                 await self._speak(self._last_spoken)
             return
         if intent == "BACK_UP":
+            await self._break_from_dock(s, "explicitly told to back up", explicit=True)
             await self._back_up(s)
             return
         if intent == "GREET":
@@ -2130,6 +2174,7 @@ class AgentBrain:
             # conversational mode so the robot keeps facing the speaker and chats (rotate-only; never roams).
             # Follow-up speech flows through the normal speech-event path.
             await self._express("happy")
+            self._conversation_until = time.monotonic() + CONVERSATION_TTL
             if self.safety.check_say(s).allowed:
                 line = personality.get(getattr(s, "personality", "")).bark("greeting") \
                     or f"Hey! {s.robot_name or 'Robot'} here. What's up?"
@@ -2170,7 +2215,7 @@ class AgentBrain:
             return
         if intent == "EXPLORE":
             # If parked on the charger, break out first (refused only when battery is actually low).
-            brk = await self._break_from_dock(s, "told to explore")
+            brk = await self._break_from_dock(s, "told to explore", explicit=True)
             if brk.get("handled") and not brk.get("ok"):
                 return
             self.settings.update(mode="explore", autonomy="auto")
@@ -2181,7 +2226,7 @@ class AgentBrain:
             await self._reason("command", self.settings.snapshot())
             return
         if intent == "COME":
-            brk = await self._break_from_dock(s, "called over")
+            brk = await self._break_from_dock(s, "called over", explicit=True)
             if brk.get("handled") and not brk.get("ok"):
                 return
             directive = "Come to the person who called you: find them with your camera, drive over, stay near."
@@ -2196,7 +2241,7 @@ class AgentBrain:
             # "Follow me" / "follow the cat": command mode + a pursue directive + a vision focus so the eyes
             # actively track the target. Reuses the existing pursue machinery — behavior scope, executor
             # clamps, and the safety floor are unchanged.
-            brk = await self._break_from_dock(s, "told to follow")
+            brk = await self._break_from_dock(s, "told to follow", explicit=True)
             if brk.get("handled") and not brk.get("ok"):
                 return
             target = commands.follow_target(text)

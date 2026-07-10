@@ -72,6 +72,15 @@ def test_bargein_ignores_non_command(monkeypatch):
     assert s._bargein_classify(_pcm(5000, 0.6)) is None
 
 
+def test_bargein_preserves_non_echo_conversation(monkeypatch):
+    ast.mark_speaking(5.0, text="the weather is pleasant")
+    s = _sink(monkeypatch, "yes, but what about tomorrow?")
+    intent, text = s._bargein_decode(_pcm(5000, 0.6))
+    assert intent is None
+    assert text == "yes, but what about tomorrow?"
+    ast.cancel()
+
+
 def test_bargein_rejects_self_echo(monkeypatch):
     ast.mark_speaking(5.0, text="okay I will stop now")   # our own TTS says a (would-be) trigger
     s = _sink(monkeypatch, "stop now")

@@ -192,14 +192,16 @@ text (Arnold, Jarvis, HAL, Samantha, Banderas). The UI's Config → Personas sec
 single settings PATCH of `{voice, voice_fx, personality, persona}` (downloading the base voice first if
 missing); every field remains individually adjustable afterward. See [VOICES.md](VOICES.md).
 
-## Charge breakout — commands beat the charger (unless low)
+## Charge ownership and explicit breakout
 
 A user command that needs motion no longer dies against the "resting" gate while the robot is parked on
 the dock. `agent._break_from_dock` re-takes the controller (`connection start` — `go_home` released it),
 pulses off the pads (`undock`), lifts dock mode and clears any leftover circuit-breaker HOLD, so the very
-next decision can drive. It REFUSES (and the robot says so) when the battery is at/below
-`max(autodock_pct + 10, 25)`%% (override: `AUTOBOT_MIN_UNDOCK_PCT`) — a breakout can't land below the
-go-home trigger. Wired three ways: the EXPLORE/COME voice intents call it directly; the cortex keeps the
+next decision can drive. An ordinary cortex `undock` still refuses at/below
+`max(autodock_pct + 10, 25)`%% (override: `AUTOBOT_MIN_UNDOCK_PCT`), but an explicit spoken/UI movement
+gets a bounded 60-second ownership lease even when low. The lease never bypasses STOP, deadman, speed,
+duration, calibration, or freshness gates; when it expires, low battery dispatches go-home again. Wired
+three ways: the EXPLORE/COME/FOLLOW/BACK_UP voice intents call it directly; the cortex keeps the
 `undock` tool available while docked (previously ALL motion tools were stripped, so a docked robot had no
 physical way to obey "go find the cat") and is prompted to undock-first on request; the `undock` tool
 itself routes through the same helper. The autodock manager re-dispatches go-home normally if the battery
@@ -220,6 +222,13 @@ Optional, graceful. Voice taps the robot mic, transcribes ~2.5s windows with `fa
 model. Recognition runs face detection/matching on each frame (if `face_recognition` is installed),
 updating who's present and logging sightings to memory; without it, `note_sighting` still lets the vision
 model remember what it sees.
+
+On the native Air 2, the production speech path is `AgoraNativeReceiver → MediaHub → AudioSink →
+feed_speech`; `skills/voice.py` is the optional legacy path. `Hello Robot` opens a 45-second conversational
+turn window. Follow-ups in that window do not need the name, but are labeled conversation candidates: the
+cortex/VLM responds only when they plausibly continue the exchange and ignores unrelated room speech. A
+robot reply refreshes the window; after expiry the normal name/imperative rule returns. Genuine non-self-echo
+barge-in cancels TTS and enters this same path.
 
 ## System prompt
 

@@ -35,13 +35,14 @@ EFFECT_RELEASE = "release"            # give up controller ownership (robot auto
 EFFECT_RESUME = "resume"             # re-claim controller ownership
 EFFECT_MOVE_MODE = "move_mode"
 EFFECT_MOVE_SPEED = "move_speed"
+EFFECT_BATTERY_THRESHOLD = "battery_threshold"
 EFFECT_AVOID = "avoid"
 EFFECT_LASER = "laser"
 EFFECT_EYES = "eyes"
 EFFECT_SPEECH = "speech"
 EFFECT_CALIBRATION = "calibration"
 EFFECT_CLASSES = (EFFECT_MOTION, EFFECT_DOCK, EFFECT_RELEASE, EFFECT_RESUME, EFFECT_MOVE_MODE,
-                  EFFECT_MOVE_SPEED, EFFECT_AVOID, EFFECT_LASER, EFFECT_EYES, EFFECT_SPEECH,
+                  EFFECT_MOVE_SPEED, EFFECT_BATTERY_THRESHOLD, EFFECT_AVOID, EFFECT_LASER, EFFECT_EYES, EFFECT_SPEECH,
                   EFFECT_CALIBRATION)
 
 

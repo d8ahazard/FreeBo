@@ -183,11 +183,22 @@ export interface AudioStatus {
   vad_active: boolean;
   stt_active: boolean;
   stt_queue_depth: number;
+  stt_queue_dropped?: number;
+  listening_requested?: boolean;
+  listening_effective?: boolean;
+  transport_recovery?: string;
   speaking: boolean;
   bargein_ready: boolean;
   last_transcript: string;
   last_transcript_ts: number | null;
   error: string | null;
+}
+
+export interface BatteryThresholdState {
+  status: "unknown" | "sending" | "synced" | "degraded" | "unsupported";
+  configured: number | null;
+  firmware: number | null;
+  error?: string;
 }
 
 // Phase 1 observability: one row of the structured event journal — the exact shape of the server's
@@ -220,7 +231,7 @@ export interface EventRow {
 }
 
 export type AutobotEvent =
-  | { type: "hello"; settings: Settings; brain: BrainStatus; tts: TtsState; identity?: Identity; audio?: AudioStatus }
+  | { type: "hello"; settings: Settings; brain: BrainStatus; tts: TtsState; identity?: Identity; audio?: AudioStatus; battery_threshold?: BatteryThresholdState }
   | { type: "settings"; changed: string[]; settings: Settings }
   | { type: "telemetry"; telemetry: Telemetry }
   | { type: "thought"; text: string; ts: number }
@@ -234,6 +245,7 @@ export type AutobotEvent =
   | { type: "estop_reset"; ok: boolean; latched?: boolean; master_inhibited?: boolean }
   | { type: "capabilities"; master_inhibited: boolean; generation: number; capabilities: Capabilities; ts: number }
   | { type: "audio_status"; audio: AudioStatus; ts: number }
+  | { type: "heard"; text: string; speaker: string; conversation_candidate?: boolean; ts: number }
   | { type: "approval_request"; id: string; tool: string; args: Record<string, unknown>; requester: string; reason: string; ts: number }
   | { type: "approval_resolved"; id: string; approved: boolean; ts: number }
   | { type: "proposal"; seq: number; verb: string; args: Record<string, unknown>; ts: number }

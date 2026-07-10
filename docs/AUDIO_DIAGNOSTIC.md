@@ -11,6 +11,20 @@ The listening pipeline under test is the native path:
 robot mic → Agora RTC → `AgoraNativeReceiver` (16 kHz PCM) → `MediaHub` → `AudioSink` → `brain.feed_speech`.
 The legacy 2.5 s `skills/voice.py` chunker is NOT on this path.
 
+## Runtime reliability contract
+
+- The Air 2 join always declares an outbound PCMA track and continuously publishes silence while listening;
+  this keepalive is required for the robot to sustain its mic and is independent of the Talk toggle.
+- A stalled `audio_count` triggers the full 102001/102003 call handshake, then a bounded RTC rejoin after
+  repeated failed checks (12 s startup grace, 30 s rejoin cooldown). `audio_status.transport_recovery` exposes
+  the current stage.
+- The indicator allows a 5 s packet-burst grace (`AUTOBOT_AUDIO_LIVE_GRACE_S`): Air 2 RTC can have healthy
+  ~3 s inter-burst gaps, so the old 1.5 s status threshold falsely reported stream loss.
+- VAD uses a 0.9 s hangover so natural pauses stay in one utterance. Queue drops are counted and shown in the
+  mic indicator instead of silently disappearing.
+- During TTS, self-echo remains rejected. Genuine non-echo speech can cancel playback and enter the active
+  conversation; STOP/QUIET retain their immediate critical path.
+
 ## How to run
 
 1. Start the app on the deployment box against the real robot:

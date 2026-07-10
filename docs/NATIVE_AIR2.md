@@ -95,6 +95,13 @@ dead robot (0%) can't move regardless — release won't help at 0%; it must be c
 token-expiry reconnect re-claims control via `startControlCadence()` — fine in normal use, but if it preempts
 an in-progress go-home, the autodock manager re-sends `go_home` on its retry cadence (~2 min).
 
+`autodock_pct` is synchronized to firmware `lowBatteryPercentage` through typed RTM settings command 103011
+and confirmed from the next 101028 settings message. If confirmation fails, the app keeps enforcing its own
+threshold and reports `battery_threshold.status=degraded`; it never falsely reports synchronization.
+Dock mode is a hard AI/executor gate from threshold crossing through charging. Camera, mic, STT, TTS and
+addressed reasoning stay live. An explicit user movement may reclaim control for a bounded 60-second lease;
+all normal clamps/deadman/STOP rules still apply, and low battery re-releases control when the lease expires.
+
 ## Media plane (RTC) — stall watchdog (fixes "had to sleep/wake")
 
 ICE consent (aioice STUN) can fail mid-session (`TransactionTimeout`); the media silently dies and the brain
@@ -178,15 +185,18 @@ from the EBO app's own bytecode (`com.enabot.lib_device.agora.f.j`), not guessed
 - **Role:** the join is a **broadcaster** (`role:"host"`, LIVE_BROADCASTING-equivalent). The robot plays any
   broadcaster's published audio once intercom is on — there is no special publish trick, just publish + enable.
 - **Wire path:**
-  1. `build_rtp_capabilities()` adds a PCMA **send** codec to the join `ortc.rtpCapabilities` (without a
-     declared send codec the gateway drops our RTP). Enabled when talkback is on.
+  1. `build_rtp_capabilities()` always adds a PCMA **send** codec to the join `ortc.rtpCapabilities` (without a
+     declared send codec the gateway drops our RTP). Silence publishing sustains the mic even when talkback is off.
   2. On the first clip, `Air2NativeLink._open_call_mode()` replays the app's exact handshake:
      RTM **`102001 {open:1}`** (open audio session) → wait → **`102003 {open:1}`** (intercom app→robot ON).
   3. `AgoraNativeReceiver._send_publish_offer()` sends the gateway `publish` offer
      (`{state:"offer", ortc:[{stream_type:"audio", ssrcs:[{ssrcId}]}]}`) so our SSRC is registered, then the
      publish loop streams 20 ms G.711 A-law RTP (silence keepalive + queued TTS).
+- Every PCMA payload is exactly 160 bytes, speech talkspurts set the RTP marker, and transmission uses a
+  monotonic 20 ms deadline instead of accumulating `sleep(0.02)` drift. PCMA payload type 8 is the verified
+  robot format; Opus support in the helper is experimental and is not used for robot playback.
 - The brain/web render the WAV and call `Air2NativeLink.publish_speech(wav)` (TTS stays out of the robot
-  layer). Gated by **`AUTOBOT_AIR2_NATIVE_TALK=1`** (default off; it switches the join to publish-capable caps).
+  layer). Audible talkback is gated by **`AUTOBOT_AIR2_NATIVE_TALK=1`**; the silence keepalive is not.
 - Standalone check: `python scripts/play_on_robot.py [clip.wav]` (defaults to a test tone).
 
 **Session-loop robustness (the bug that hid this):** a single bad/unexpected signaling frame must never drop
@@ -253,7 +263,8 @@ need a torch/triton pair where `torch.compile` works. The global Python had a br
   `skills/voice.py` chunker. It has an **adaptive RMS noise floor** (learns only during confident silence and
   never while we're speaking; enter/exit hysteresis; clamped so it can't learn speech as noise; set a fixed
   `AUTOBOT_STT_RMS` to disable adaptation). Per-stage diagnostics: `GET /api/diag/audio`.
-- **Barge-in**: STOP/QUIET are detected DURING our own TTS by a bounded barge-in worker (the media callback
+- **Barge-in**: STOP/QUIET and genuine conversational interruptions are detected DURING our own TTS by a
+  bounded barge-in worker (the media callback
   only enqueues the newest window; STT runs off-thread). Outbound TTS is sanitized so the robot never utters a
   trigger word; self-echo is rejected against the in-flight TTS text. A confirmed critical command cancels the
   TTS clip (`Air2NativeLink.cancel_playback` — drops the clip's RTP, keeps silence so the mic/call stays

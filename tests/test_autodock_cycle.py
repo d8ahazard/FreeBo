@@ -13,11 +13,14 @@ from autobot.web import server  # noqa: E402
 
 @pytest.fixture(autouse=True)
 def _fresh_state():
-    server._autodock.update({"phase": "idle", "last_send": 0.0, "resume_ts": 0.0})
+    server._autodock.update({"phase": "idle", "last_send": 0.0, "resume_ts": 0.0,
+                             "charge_lost_since": 0.0})
     server.SETTINGS.update(autodock_pct=15, resume_pct=90, autonomy="auto", asleep=False)
     server.brain.exit_dock_mode()
+    server.brain.dock_override_until = 0.0
     yield
-    server._autodock.update({"phase": "idle", "last_send": 0.0, "resume_ts": 0.0})
+    server._autodock.update({"phase": "idle", "last_send": 0.0, "resume_ts": 0.0,
+                             "charge_lost_since": 0.0})
     server.brain.exit_dock_mode()
     server.SETTINGS.update(autonomy="manual")
 
@@ -97,6 +100,9 @@ async def test_charge_flap_clears_dock_mode(monkeypatch):
     await server._maybe_autodock({"battery": 16, "charge": 1})
     assert server._autodock["phase"] == "charging"
     await server._maybe_autodock({"battery": 17, "charge": 0})
+    assert server._autodock["phase"] == "charging"   # one bad poll cannot reclaim motors
+    server._autodock["charge_lost_since"] = time.monotonic() - server.CHARGE_LOSS_HYSTERESIS_S - 1
+    await server._maybe_autodock({"battery": 17, "charge": 0})
     assert server._autodock["phase"] == "idle"
     assert server.brain.dock_mode is False
     assert "connection:start" in calls
@@ -118,3 +124,27 @@ async def test_autodock_disabled_when_zero(monkeypatch):
     server.SETTINGS.update(autodock_pct=0)
     await server._maybe_autodock({"battery": 5, "charge": 0})
     assert calls == []
+
+
+async def test_explicit_override_temporarily_suppresses_redock(monkeypatch):
+    calls = _record_actions(monkeypatch)
+    server.brain.grant_dock_override(60)
+    await server._maybe_autodock({"battery": 5, "charge": 0})
+    assert calls == []
+    server.brain.dock_override_until = time.monotonic() - 1
+    await server._maybe_autodock({"battery": 5, "charge": 0})
+    assert "go_home" in calls
+
+
+async def test_threshold_sync_calls_typed_link_command(monkeypatch):
+    seen = []
+
+    async def set_threshold(pct, source="operator"):
+        seen.append((pct, source))
+        return {"ok": True, "sync": {"status": "synced", "configured": pct, "firmware": pct}}
+
+    monkeypatch.setattr(server.LINK, "set_low_battery_threshold", set_threshold, raising=False)
+    server.SETTINGS.update(autodock_pct=20)
+    res = await server._sync_autodock_threshold(force=True)
+    assert res["ok"] is True
+    assert seen == [(20, "operator")]

@@ -7,6 +7,7 @@ import type { AudioStatus } from "../types";
  */
 const STATE_STYLE: Record<string, { dot: string; text: string; pulse?: boolean }> = {
   "OFF": { dot: "bg-mut", text: "text-mut" },
+  "INHIBITED": { dot: "bg-gold", text: "text-gold" },
   "NO MIC STREAM": { dot: "bg-bad", text: "text-bad" },
   "ERROR": { dot: "bg-bad", text: "text-bad", pulse: true },
   "LISTENING": { dot: "bg-accent", text: "text-accent" },
@@ -30,7 +31,9 @@ export default function MicIndicator({ audio, allowAudioIn }: { audio: AudioStat
   const title = audio
     ? `mic: ${state}\nrms ${Math.round(audio.current_rms)} · floor ${Math.round(audio.noise_floor)} · enter ${Math.round(audio.enter_threshold)} / exit ${Math.round(audio.exit_threshold)}`
       + `\nstream ${audio.stream_live ? "live" : "down"}${audio.last_audio_age_ms != null ? ` (${audio.last_audio_age_ms}ms)` : ""}`
-      + `\nqueue ${audio.stt_queue_depth}${audio.bargein_ready ? " · barge-in ready" : ""}${audio.error ? `\nerror: ${audio.error}` : ""}`
+      + `\nlisten requested=${audio.listening_requested !== false} effective=${audio.listening_effective === true}`
+      + `\nqueue ${audio.stt_queue_depth} · dropped ${audio.stt_queue_dropped ?? 0}${audio.bargein_ready ? " · barge-in ready" : ""}`
+      + `${audio.transport_recovery ? `\nrecovery: ${audio.transport_recovery}` : ""}${audio.error ? `\nerror: ${audio.error}` : ""}`
     : "mic status unavailable";
 
   return (

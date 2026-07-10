@@ -221,13 +221,16 @@ async def _startup():
             global AUDIO_SINK
             AUDIO_SINK = AudioSink(
                 on_utterance=lambda text: brain.feed_speech(text, "someone nearby", False),
-                on_critical=brain.handle_critical)   # barge-in: STOP/QUIET heard while the robot is talking
+                on_critical=brain.handle_critical,
+                on_bargein_utterance=brain.handle_bargein_utterance)
             # P0-R4.3/R4.7: the kernel owns the listening decision. requested = Hear toggle; permitted =
             # effective (Hear on AND not master STOP AND not asleep). When not permitted the sink stops VAD/STT
             # AND barge-in processing (raw transport liveness is still measured for diagnostics). During master
             # STOP, TTS is already cancelled so barge-in is moot; the UI STOP/RESUME is the operator control.
             AUDIO_SINK.requested = lambda: bool(SETTINGS.snapshot().allow_audio_in)
             AUDIO_SINK.permitted = lambda: brain.safety.check_listen(SETTINGS.snapshot()).effective_enabled
+            AUDIO_SINK.transport_status = lambda: {
+                "audio_recovery": getattr(LINK, "_audio_recovery", "")}
             AUDIO_SINK.attach(_active_hub())
     # agent_next_2 §4.2: wire the central effect admitter into the link so every non-zero physical effect is
     # admitted + ticketed + correlated (no rtm._send bypass). No-op on links without the hook (mock).
@@ -392,8 +395,23 @@ async def _boot_auto_arm():
 
 # Auto-recharge state machine (driven from the telemetry poller): idle -> sent (go_home dispatched, retrying
 # until charging) -> charging -> resuming (undock + resume roaming at resume_pct) -> idle.
-_autodock: dict = {"phase": "idle", "last_send": 0.0, "resume_ts": 0.0}
+_autodock: dict = {"phase": "idle", "last_send": 0.0, "resume_ts": 0.0, "charge_lost_since": 0.0}
 AUTODOCK_RETRY_S = float(os.environ.get("AUTOBOT_AUTODOCK_RETRY_S", "120"))
+CHARGE_LOSS_HYSTERESIS_S = float(os.environ.get("AUTOBOT_CHARGE_LOSS_HYSTERESIS_S", "8"))
+_threshold_sync_ts = 0.0
+
+
+async def _sync_autodock_threshold(force: bool = False) -> dict:
+    """Keep the app and Air 2 firmware on one percentage threshold; fail soft on unsupported links."""
+    global _threshold_sync_ts
+    fn = getattr(LINK, "set_low_battery_threshold", None)
+    if not callable(fn):
+        return {"ok": False, "status": "unsupported"}
+    now = time.monotonic()
+    if not force and (now - _threshold_sync_ts) < 60.0:
+        return {"ok": False, "status": "cooldown"}
+    _threshold_sync_ts = now
+    return await fn(SETTINGS.snapshot().autodock_pct, source="operator")
 
 
 def _autodock_obs(type_: str, **detail) -> None:
@@ -417,8 +435,11 @@ async def _maybe_autodock(t: dict):
     charging = t.get("charge") == 1
     now = time.monotonic()
     phase = _autodock["phase"]
+    if now < brain.dock_override_until:
+        return
 
     if charging:
+        _autodock["charge_lost_since"] = 0.0
         if phase in ("idle", "sent"):
             _autodock["phase"] = "charging"
             _autodock_obs("autodock_charging", battery=int(batt))
@@ -431,6 +452,18 @@ async def _maybe_autodock(t: dict):
 
     # --- not charging ---
     if phase in ("charging", "resuming"):
+        # A successful resume deliberately leaves the contacts; close that cycle immediately. Hysteresis is
+        # only for an unexpected charge loss while we intend to remain docked.
+        if phase == "resuming":
+            _autodock["charge_lost_since"] = 0.0
+        else:
+            lost_since = float(_autodock.get("charge_lost_since", 0.0) or 0.0)
+            if not lost_since:
+                _autodock["charge_lost_since"] = now
+                return
+            if (now - lost_since) < CHARGE_LOSS_HYSTERESIS_S:
+                return
+            _autodock["charge_lost_since"] = 0.0
         # Left the dock (resume manager finished, someone picked her up, or the charge flag dropped).
         # ALSO lift dock mode: onboard docking is no longer in progress, and leaving it parked here wedged
         # AI motion permanently ("docking (control released to robot)" with charge=0 — observed live July 9).
@@ -546,6 +579,13 @@ async def _telemetry_poller():
         try:
             t = await LINK.telemetry()
             await emit({"type": "telemetry", "telemetry": t})
+            fw_thr = t.get("lowBatteryPercentage")
+            app_thr = SETTINGS.snapshot().autodock_pct
+            sync_status = str(getattr(LINK, "_threshold_sync", {}).get("status", "unknown"))
+            if (isinstance(fw_thr, (int, float)) and int(fw_thr) != int(app_thr)) \
+                    or (fw_thr is None and sync_status in ("unknown", "degraded")):
+                with contextlib.suppress(Exception):
+                    await _sync_autodock_threshold()
             await _maybe_autodock(t)
             _feed_imu_to_slam(t)
             with contextlib.suppress(Exception):
@@ -642,6 +682,8 @@ def _state_payload() -> dict:
         },
         "setup": {"complete": s.setup_complete},
         "audio": (AUDIO_SINK.audio_status() if (AUDIO_SINK and hasattr(AUDIO_SINK, "audio_status")) else None),
+        "battery_threshold": dict(getattr(LINK, "_threshold_sync", {
+            "status": "unsupported", "configured": s.autodock_pct, "firmware": None})),
         "build": _frontend_build(),
         "journal": (obs.journal().health() if obs.journal() is not None else {"configured": False}),
     })
@@ -799,11 +841,14 @@ async def api_settings(req: Request):
         with contextlib.suppress(Exception):
             from ..brain import audio_state
             audio_state.cancel()                              # cancel active TTS + flush queued playback
+    threshold_sync = None
+    if "autodock_pct" in body:
+        threshold_sync = await _sync_autodock_threshold(force=True)
     await emit({"type": "settings", "changed": changed, "settings": SETTINGS.public_dict()})
     if {"allow_motion", "allow_video", "allow_audio_in", "talk_enabled", "allow_think",
             "asleep", "overseer"} & set(changed):
         await _emit_capabilities()
-    return JSONResponse({"ok": True, "changed": changed, **_state_payload()})
+    return JSONResponse({"ok": True, "changed": changed, "threshold_sync": threshold_sync, **_state_payload()})
 
 
 # agent_next_4 §8.6: cache software provenance ONCE at import (no git subprocess per export).
@@ -1754,6 +1799,16 @@ async def api_memory_clear():
 
 
 # ------------- manual controls (clamped, but not autonomy-gated) -------------
+async def _explicit_control_takeover() -> None:
+    """Reclaim ownership for a bounded user-requested move after onboard docking released it."""
+    brain.grant_dock_override(60.0)
+    _autodock["phase"] = "idle"
+    _autodock["charge_lost_since"] = 0.0
+    with contextlib.suppress(Exception):
+        await LINK.connection("start")
+    brain.exit_dock_mode()
+
+
 @app.post("/api/control")
 async def api_control(req: Request):
     body = await req.json()
@@ -1772,12 +1827,15 @@ async def api_control(req: Request):
         # operator override could be added here later; there is intentionally none today.)
         if not s.allow_motion:
             return JSONResponse({"ok": False, "blocked": "Move ability off"})
+        nonzero = abs(float(body.get("ly", 0.0) or 0.0)) > 1e-6 \
+            or abs(float(body.get("rx", 0.0) or 0.0)) > 1e-6
+        if nonzero and (brain.dock_mode or brain._resting(brain.buffer.telemetry or {})):
+            await _explicit_control_takeover()
         # Manual motion preempts + cancels any active AI action and clears any circuit-breaker HOLD (the human
         # is now in control). Manual control stays direct (only speed/duration-clamped by the safety floor).
         with contextlib.suppress(Exception):
             await brain.executor.preempt("manual takeover")
             brain.executor.reset_breaker()
-            brain.exit_dock_mode()      # the human is in control; dock parking no longer applies
         d = brain.safety.check_drive(s, body.get("ly", 0.0), body.get("rx", 0.0),
                                      body.get("duration", 0.4), source="manual")
         if not d.allowed:
@@ -1795,7 +1853,11 @@ async def api_control(req: Request):
                                             ticket_id=tk.ticket_id))
     if kind == "action":
         name = str(body.get("name", ""))
-        return JSONResponse(await LINK.action(name))
+        if name in ("dock", "dock_release", "go_home"):
+            await brain.enter_dock_mode("manual dock")
+        elif name == "undock":
+            await _explicit_control_takeover()
+        return JSONResponse(await LINK.action(name, source="manual"))
     if kind == "connection":
         return JSONResponse(await LINK.connection(str(body.get("state", "start"))))
     if kind == "say":

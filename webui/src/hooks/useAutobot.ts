@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api, connectWs } from "../api";
-import type { AudioStatus, AutobotEvent, BrainStatus, EventRow, FeedItem, Identity, OverseerLogItem, PendingApproval, PersonaPack, Settings, Telemetry, TtsState } from "../types";
+import type { AudioStatus, AutobotEvent, BatteryThresholdState, BrainStatus, EventRow, FeedItem, Identity, OverseerLogItem, PendingApproval, PersonaPack, Settings, Telemetry, TtsState } from "../types";
 
 // Bounded client-side journal buffer: the /ws channel seeds a catch-up window then streams live events.
 // Cap keeps browser memory bounded; dedup by event id suppresses overlap between catch-up and live.
@@ -23,6 +23,7 @@ export function useAutobot() {
   const [connected, setConnected] = useState(false);
   const [estopLatched, setEstopLatched] = useState(false);
   const [audioStatus, setAudioStatus] = useState<AudioStatus | null>(null);
+  const [batteryThreshold, setBatteryThreshold] = useState<BatteryThresholdState | null>(null);
   const [journalEvents, setJournalEvents] = useState<EventRow[]>([]);
   // Bumped on every WS "hello" (each (re)connect gets one). Streaming consumers key on it: a server restart
   // kills long-lived responses (the MJPEG <img>) which never retry on their own — the WS reconnect is the
@@ -70,6 +71,7 @@ export function useAutobot() {
           setTts(e.tts);
           if (typeof e.brain?.estop_latched === "boolean") setEstopLatched(e.brain.estop_latched);
           if (e.audio) setAudioStatus(e.audio);
+          if (e.battery_threshold) setBatteryThreshold(e.battery_threshold);
           if (e.identity) {
             setIdentity(e.identity);
             setApprovals(e.identity.pending ?? []);
@@ -128,6 +130,11 @@ export function useAutobot() {
         case "audio_status":
           setAudioStatus(e.audio);
           break;
+        case "heard":
+          pushFeed({ kind: "heard", text: `Heard: “${e.text}”`,
+                     detail: e.conversation_candidate ? "conversation candidate" : "ambient/addressed rules apply",
+                     ts: e.ts });
+          break;
         case "approval_request":
           setApprovals((a) => [...a.filter((p) => p.id !== e.id), { id: e.id, tool: e.tool, args: e.args, requester: e.requester, reason: e.reason, ts: e.ts }]);
           pushFeed({ kind: "approval", text: `${e.requester} wants: ${e.tool}`, detail: e.reason, ts: e.ts });
@@ -159,6 +166,7 @@ export function useAutobot() {
     setPersonalities(s.personalities ?? []);
     if (typeof s.brain?.estop_latched === "boolean") setEstopLatched(s.brain.estop_latched);
     if (s.audio) setAudioStatus(s.audio);
+    if (s.battery_threshold) setBatteryThreshold(s.battery_threshold);
     if (s.identity) {
       setIdentity(s.identity);
       setApprovals(s.identity.pending ?? []);
@@ -174,9 +182,10 @@ export function useAutobot() {
   const save = useCallback(async (changes: Partial<Settings>) => {
     const res = await api.saveSettings(changes);
     if (res.settings) setSettings(res.settings);
+    if (res.battery_threshold) setBatteryThreshold(res.battery_threshold);
     return res;
   }, []);
 
   // refreshState re-pulls /api/state — used after voice downloads so the voice list + pack readiness update.
-  return { settings, telemetry, brain, tts, personas, personalities, feed, identity, approvals, overseerLog, connected, estopLatched, audioStatus, journalEvents, wsEpoch, save, pushFeed, refreshState: loadState };
+  return { settings, telemetry, brain, tts, personas, personalities, feed, identity, approvals, overseerLog, connected, estopLatched, audioStatus, batteryThreshold, journalEvents, wsEpoch, save, pushFeed, refreshState: loadState };
 }

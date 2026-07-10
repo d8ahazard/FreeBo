@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import math
 import os
 import threading
 import time
@@ -29,6 +30,7 @@ from .media_hub import MediaHub
 EFFECT_DOCK, EFFECT_AVOID, EFFECT_LASER = "dock", "avoid", "laser"
 EFFECT_RELEASE, EFFECT_RESUME = "release", "resume"
 EFFECT_MOVE_MODE, EFFECT_MOVE_SPEED, EFFECT_EYES = "move_mode", "move_speed", "eyes"
+EFFECT_BATTERY_THRESHOLD = "battery_threshold"
 EFFECT_MOTION = "motion"
 
 # named eye states -> emote (mirror proto.py / sidecar)
@@ -50,11 +52,12 @@ class Air2NativeLink(RobotLink):
         self.rtm = RtmNode(self._provider, on_event=self._on_rtm_event)
         # Audio: ALWAYS declare RECV audio in the RTC join so the gateway forwards the robot's mic (needed for
         # STT/voice — sniffing proved the RTM mic handshake was already correct; the missing piece was the
-        # recv-audio capability). SEND audio (talkback onto the robot's speaker) is on by default; disable with
-        # AUTOBOT_AIR2_NATIVE_TALK=0. Either way we now pass real caps (never None), so mic always flows.
+        # recv-audio capability). A SEND audio track is always declared because the robot only sustains its mic
+        # while it receives the app's silence keepalive. AUTOBOT_AIR2_NATIVE_TALK controls audible TTS, not the
+        # transport keepalive needed for listening.
         self._native_talk = os.environ.get("AUTOBOT_AIR2_NATIVE_TALK", "1").strip().lower() in (
             "1", "true", "yes", "on")
-        caps = build_rtp_capabilities(send_audio=self._native_talk)
+        caps = build_rtp_capabilities(send_audio=True)
         self.receiver = AgoraNativeReceiver(session_provider=self._provider, hub=self.hub,
                                             rtp_capabilities=caps)
         self._media_started = False
@@ -64,6 +67,11 @@ class Air2NativeLink(RobotLink):
         self._tx_audio = 0
         self._call_open = False   # have we run the 102001->102003 call-mode handshake this session?
         self._last_audio_seen = 0   # last observed hub audio_count — re-open the mic when it stops growing
+        self._audio_stall_checks = 0
+        self._audio_rejoin_ts = 0.0
+        self._audio_started_ts = time.monotonic()
+        self._audio_recovery = "starting"
+        self._threshold_sync: dict[str, Any] = {"status": "unknown", "configured": None, "firmware": None}
         self._paused = False      # go-dark: stop all robot I/O (drive/audio/media) but keep the session warm
 
     # --- shared session provider (used by BOTH the RTM sidecar and the RTC receiver) ---
@@ -210,6 +218,7 @@ class Air2NativeLink(RobotLink):
         # healthy stream (full re-handshake still only happens when the mic actually stalled).
         cnt = self.hub.stats().get("audio_count", 0)
         audio_live = cnt > self._last_audio_seen
+        self._audio_stall_checks = 0 if audio_live else self._audio_stall_checks + 1
         interval = 5 if audio_live else 2
         if time.time() - self._audio_req_ts < interval:
             return
@@ -221,10 +230,23 @@ class Air2NativeLink(RobotLink):
             # outbound audio from us (like the app does in live view), otherwise it sends one short burst after
             # the handshake and stops. Start our G.711 publish loop (silence keepalive + any queued TTS) so the
             # call stays open and the robot keeps streaming its mic. Idempotent (no-op once running).
-            if self._native_talk and hasattr(self.receiver, "ensure_publishing"):
+            if hasattr(self.receiver, "ensure_publishing"):
                 self.receiver.ensure_publishing()
+            self._audio_recovery = "live" if audio_live else "reopening call mode"
+            # Three failed 2-second reopen checks means the RTC audio track itself is stale. Rejoin the media
+            # session, but never more than once per 30s; control/STOP state lives in RTM and is untouched.
+            if not audio_live and self._audio_stall_checks >= 3 \
+                    and (time.monotonic() - self._audio_started_ts) >= 12.0 \
+                    and (time.monotonic() - self._audio_rejoin_ts) >= 30.0:
+                self._audio_rejoin_ts = time.monotonic()
+                self._audio_recovery = "rejoining RTC"
+                await self.receiver.stop()
+                self.receiver.start()
+                self._audio_started_ts = time.monotonic()
+                self._call_open = False
+                self._audio_stall_checks = 0
         except Exception:  # noqa: BLE001
-            pass
+            self._audio_recovery = "recovery failed"
 
     async def telemetry(self) -> dict[str, Any]:
         self._ensure_media()
@@ -233,6 +255,7 @@ class Air2NativeLink(RobotLink):
         from .frames import EYE_ANIMATIONS
         st = self._tel()
         jpeg = self.hub.latest_video_jpeg()
+        telemetry_age = self.rtm.status_age()
         out = {"ok": True, "connected": self._connected(), "awake": True, "battery": self._battery(),
                "charge": self._charging(), "codec": "agora", "frames_received": 1 if jpeg else 0,
                "toggles": {}, "eyes_animation": st.get("eyes"), "eye_animations": list(EYE_ANIMATIONS.keys()),
@@ -242,7 +265,12 @@ class Air2NativeLink(RobotLink):
                "video_frames": self.hub.stats().get("video_count", 0),
                "video_degraded": self.hub.stats().get("degraded_count", 0),
                "audio_frames": self.hub.stats().get("audio_count", 0),
-               "telemetry_age": round(self.rtm.status_age(), 2),   # genuine source-update age (HOLD-on-stale)
+               "audio_recovery": self._audio_recovery,
+               "battery_threshold_sync": dict(self._threshold_sync),
+               # Never emit Infinity/NaN (strict JSON rejects it). Unknown source age remains a large finite
+               # value so every stale-telemetry motion gate still fails closed during startup/reconnect.
+               "telemetry_age": (round(telemetry_age, 2)
+                                 if math.isfinite(telemetry_age) else 1_000_000_000.0),
                "ts": time.time()}
         for k in ("imu", "accel", "gyro", "tof", "distance", "obstacle", "wifi", "wifiStrength",
                   "laser", "moveSpeed", "moveMode", "lowBatteryPercentage", "liveStatus", "avoidobstacle"):
@@ -406,6 +434,30 @@ class Air2NativeLink(RobotLink):
 
     async def set_move_speed(self, speed: int, *, source: str = "ai") -> dict[str, Any]:
         return await self._effect(EFFECT_MOVE_SPEED, {"cmd": "move_speed", "speed": int(speed)}, source=source)
+
+    async def set_low_battery_threshold(self, percentage: int, *, source: str = "operator") -> dict[str, Any]:
+        """Write the firmware threshold and confirm it from the next 101028 settings telemetry."""
+        pct = max(0, min(60, int(percentage)))
+        self._threshold_sync = {"status": "sending", "configured": pct,
+                                "firmware": self._tel().get("lowBatteryPercentage")}
+        res = await self._effect(EFFECT_BATTERY_THRESHOLD,
+                                 {"cmd": "battery_threshold", "percentage": pct}, source=source)
+        if not res.get("ok"):
+            self._threshold_sync["status"] = "degraded"
+            self._threshold_sync["error"] = res.get("error") or res.get("blocked") or "send failed"
+            return {**res, "sync": dict(self._threshold_sync)}
+        deadline = time.monotonic() + 4.0
+        while time.monotonic() < deadline:
+            fw = self._tel().get("lowBatteryPercentage")
+            self._threshold_sync["firmware"] = fw
+            if isinstance(fw, (int, float)) and int(fw) == pct:
+                self._threshold_sync["status"] = "synced"
+                self._threshold_sync.pop("error", None)
+                return {**res, "sync": dict(self._threshold_sync)}
+            await asyncio.sleep(0.2)
+        self._threshold_sync["status"] = "degraded"
+        self._threshold_sync["error"] = "firmware did not confirm threshold"
+        return {**res, "ok": False, "sync": dict(self._threshold_sync)}
 
     async def connection(self, state: str) -> dict[str, Any]:
         """Go-dark / wake (agent_next_2 §7.2). A coherent lifecycle: `stop`->pause_control (ticketed release of

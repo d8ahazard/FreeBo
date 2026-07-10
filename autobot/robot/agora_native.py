@@ -760,7 +760,15 @@ class AgoraNativeReceiver:
         if sr != 8000:
             pcm, _ = audioop.ratecv(pcm, 2, 1, sr, 8000, None)
         alaw = audioop.lin2alaw(pcm, 2)
-        return [alaw[i:i + 160] for i in range(0, len(alaw), 160) if alaw[i:i + 160]]
+        silence = audioop.lin2alaw(b"\x00\x00" * 160, 2)
+        frames = []
+        for i in range(0, len(alaw), 160):
+            frame = alaw[i:i + 160]
+            if frame:
+                # Every PCMA RTP packet represents exactly 20 ms / 160 samples. A short final payload made
+                # some gateways conceal/drop the tail and could produce an audible click at sentence joins.
+                frames.append(frame + silence[:160 - len(frame)])
+        return frames
 
     @staticmethod
     def _alaw_silence() -> bytes:
@@ -803,16 +811,23 @@ class AgoraNativeReceiver:
         await asyncio.sleep(0.2)   # let the gateway register the sender before the first RTP lands
         silence = self._alaw_silence()
         sent = 0
+        loop = asyncio.get_running_loop()
+        next_send = loop.time()
+        last_pid = None
         while self.connected:
             payload = silence
+            pid = None
             if self._tts_payloads:
                 pid, frame = self._tts_payloads.popleft()
                 # Cancelled clip: drop its frame, emit silence instead (keeps the call/mic alive).
                 payload = silence if pid in self._cancelled_playbacks else frame
                 if not self._tts_payloads or self._tts_payloads[0][0] != pid:
                     self._finish_playback(pid)   # this clip's frames are exhausted
+            # Marker starts each speech talkspurt so the receiver can reset jitter/concealment cleanly after
+            # keepalive silence. The RTP clock remains continuous across silence and clips.
+            marker = pid is not None and pid != last_pid
             pkt = RtpPacket(payload_type=8, sequence_number=self._pub_seq & 0xFFFF,
-                            timestamp=self._pub_ts & 0xFFFFFFFF, ssrc=self._pub_ssrc, marker=False)
+                            timestamp=self._pub_ts & 0xFFFFFFFF, ssrc=self._pub_ssrc, marker=marker)
             pkt.payload = payload
             try:
                 await dtls._send_rtp(pkt.serialize())
@@ -824,7 +839,16 @@ class AgoraNativeReceiver:
             sent += 1
             if sent == 50:
                 print("[agora-native] audio publish active (G.711 A-law)", flush=True)
-            await asyncio.sleep(0.02)
+            last_pid = pid
+            # Deadline pacing avoids asyncio.sleep(20ms) drift/jitter accumulating across a long clip. Never
+            # burst packets to catch up after a scheduler/network stall; resume from the current clock.
+            next_send += 0.02
+            delay = next_send - loop.time()
+            if delay <= 0:
+                next_send = loop.time()
+                await asyncio.sleep(0)
+            else:
+                await asyncio.sleep(delay)
 
     def _finish_playback(self, pid: int) -> None:
         hb = self._playbacks.get(pid)

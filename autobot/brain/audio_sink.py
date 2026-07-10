@@ -43,6 +43,7 @@ def _is_hallucination(text: str) -> bool:
 class AudioSink:
     def __init__(self, on_utterance: Optional[Callable[[str], None]] = None, *,
                  on_critical: Optional[Callable[[str], None]] = None,
+                 on_bargein_utterance: Optional[Callable[[str], None]] = None,
                  sample_rate: int = 16000, rms_threshold: int = 0,
                  min_speech_s: float = 0.0, hang_s: float = 0.0, max_utt_s: float = 0.0) -> None:
         # The Air 2 mic comes in quiet over G.711 (speech ~400-700 RMS), so the VAD threshold is low and
@@ -72,9 +73,10 @@ class AudioSink:
         # sink stops VAD/STT and clears partial buffers, but raw transport liveness is still measured.
         self.requested = None   # Optional[Callable[[], bool]]
         self.permitted = None   # Optional[Callable[[], bool]]
+        self.transport_status = None  # Optional[Callable[[], dict]]
         self.sample_rate = sample_rate
         self.min_speech_s = min_speech_s or float(os.environ.get("AUTOBOT_STT_MIN_SPEECH", "0.4"))
-        self.hang_s = hang_s or float(os.environ.get("AUTOBOT_STT_HANG", "0.7"))
+        self.hang_s = hang_s or float(os.environ.get("AUTOBOT_STT_HANG", "0.9"))
         self.max_utt_s = max_utt_s or float(os.environ.get("AUTOBOT_STT_MAX_UTT", "12.0"))
         self.queue_max = int(os.environ.get("AUTOBOT_STT_QUEUE", "6"))
 
@@ -116,6 +118,7 @@ class AudioSink:
         self._vad_ends = 0            # times an utterance segment closed (accepted or dropped)
         self._seg_accepted = 0        # segments long enough to enqueue for STT
         self._seg_dropped_short = 0   # segments dropped as too-short (cough/click)
+        self._queue_dropped = 0       # oldest segments discarded when STT cannot keep up
         self._stt_runs = 0            # STT transcriptions attempted
         self._stt_fail = 0            # STT transcriptions that raised
         self._last_seg_dur = 0.0      # duration (s) of the last closed segment
@@ -137,6 +140,7 @@ class AudioSink:
         # energy-gated + self-echo-rejected. on_critical fires the moment a keyword lands (clock starts at the
         # keyword, not the normal VAD hang). on_critical MUST do its own thread-safe loop handoff.
         self.on_critical = on_critical
+        self.on_bargein_utterance = on_bargein_utterance
         self._bargein = os.environ.get("AUTOBOT_BARGEIN", "1").strip().lower() in ("1", "true", "yes", "on")
         self._bi_min_rms = int(os.environ.get("AUTOBOT_BARGEIN_MIN_RMS", "1500"))
         self._bi_window_s = float(os.environ.get("AUTOBOT_BARGEIN_WINDOW", "1.2"))
@@ -264,7 +268,11 @@ class AudioSink:
             stt_busy = self._stt_busy
             last_rms = self._last_rms
         age = (now - self._last_chunk_ts) if self._last_chunk_ts else None
-        transport_live = age is not None and age <= 1.5
+        # Air 2's cloud RTC delivers mic packets in bursts; healthy live captures can have ~3 s gaps even while
+        # audio_count advances. A 1.5 s UI cutoff falsely flashed NO MIC STREAM between every burst. Recovery
+        # still reacts to the link's packet counter; this status grace only avoids lying about that transport.
+        live_grace = float(os.environ.get("AUTOBOT_AUDIO_LIVE_GRACE_S", "5"))
+        transport_live = age is not None and age <= live_grace
         speaking = audio_state.is_speaking()
         stt_active = stt_busy or bool(jobs)
         recent_transcript = self._last_text_ts and (now - self._last_text_ts) < 2.0
@@ -318,6 +326,7 @@ class AudioSink:
             "vad_active": in_speech,
             "stt_active": stt_active,
             "stt_queue_depth": jobs,
+            "stt_queue_dropped": self._queue_dropped,
             "echo_gated": echo_gated,
             "speaking": speaking,
             "bargein_ready": bool(self.on_critical and self._bargein and speaking),
@@ -326,7 +335,16 @@ class AudioSink:
             # Clear the surfaced error after recovery (>3s) but keep last-error history in self.last_error.
             "error": (self.last_error if recent_error else None),
             "last_error_history": self.last_error,
+            "transport_recovery": self._transport_recovery(),
         }
+
+    def _transport_recovery(self) -> str:
+        if not callable(self.transport_status):
+            return ""
+        try:
+            return str((self.transport_status() or {}).get("audio_recovery", ""))
+        except Exception:  # noqa: BLE001
+            return ""
 
     def attach(self, hub) -> None:
         self._running = True
@@ -451,6 +469,7 @@ class AudioSink:
                 # carries its enqueue time so the STT loop can report queue-wait latency.
                 while len(self._jobs) >= self.queue_max:
                     self._jobs.popleft()
+                    self._queue_dropped += 1
                 self._jobs.append((seg, time.monotonic()))
                 self._cv.notify()
         else:
@@ -580,30 +599,29 @@ class AudioSink:
                 del self._bi_buf[:len(self._bi_buf) - maxb]
         self._bi_event.set()
 
-    def _bargein_classify(self, pcm: bytes) -> Optional[str]:
-        """PCM window -> 'STOP'|'QUIET'|None. Energy-gated (above likely echo level), then STT, then the NARROW
-        barge-in matcher, then self-echo rejection against the in-flight TTS text. Pure-ish (no side effects
-        beyond a diagnostic event); used by the worker and unit-testable in isolation."""
+    def _bargein_decode(self, pcm: bytes) -> tuple[Optional[str], str]:
+        """PCM window -> (critical intent, transcript). Reject self-echo before exposing ordinary speech."""
         from . import audio_state, critical_words
         try:
             if audioop.rms(pcm, 2) < self._bi_min_rms:
-                return None
+                return None, ""
         except Exception:  # noqa: BLE001
-            return None
+            return None, ""
         try:
             text = self._transcribe(pcm)
         except Exception as e:  # noqa: BLE001
             self.last_error = f"bargein stt: {type(e).__name__}: {e}"
-            return None
+            return None, ""
         if not text:
-            return None
-        intent = critical_words.match_barge_in(text)
-        if not intent:
-            return None
+            return None, ""
         if critical_words.is_self_echo(text, audio_state.current_text()):
             self._ev("bargein_rejected_echo", text=text[:40])
-            return None
-        return intent
+            return None, ""
+        return critical_words.match_barge_in(text), text
+
+    def _bargein_classify(self, pcm: bytes) -> Optional[str]:
+        """Back-compatible narrow classifier used by the critical-word tests."""
+        return self._bargein_decode(pcm)[0]
 
     def _bargein_loop(self) -> None:
         """Worker: when the robot is speaking, classify the freshest barge-in window (throttled) and fire
@@ -625,14 +643,18 @@ class AudioSink:
                 snap = bytes(self._bi_buf)
             if len(snap) < int(self.sample_rate * 0.5) * 2:   # need ~0.5s to classify
                 continue
-            intent = self._bargein_classify(snap)
-            if not intent:
+            intent, text = self._bargein_decode(snap)
+            if not text:
                 continue
             self.bargein_fires += 1
-            self._ev("bargein_fired", intent=intent)
+            self._ev("bargein_fired", intent=intent or "speech", text=text[:40])
             with self._bi_lock:
                 self._bi_buf = bytearray()
             try:
-                self.on_critical(intent)   # callback does the thread-safe loop handoff (no async here)
+                if intent:
+                    self.on_critical(intent)   # callback does the thread-safe loop handoff (no async here)
+                elif self.on_bargein_utterance:
+                    audio_state.cancel()
+                    self.on_bargein_utterance(text)
             except Exception:  # noqa: BLE001
                 pass

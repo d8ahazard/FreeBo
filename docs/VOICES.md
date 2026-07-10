@@ -100,6 +100,12 @@ continuous speech (interviews/speeches beat movie scenes), 2–3 windows of ~10�
 to XTTS as a list of speaker clips — several distinct samples condition the voice noticeably better than
 one long one.
 
+The `arnold.wav` distributed with Oobabooga's Coqui TTS extension is a community reference clip, not a
+native Coqui speaker/model. The Arnold pack uses a cleaned copy because it outperforms the previous
+mixed-source cut; XTTS still does the cloning. XTTS also has no separate accent switch. For accented English,
+combine a clean English identity reference with a clean native-language reference from the same speaker
+(the Banderas pack uses English + Spanish references).
+
 **`scripts/make_clone_ref.py`** makes the sourcing workflow repeatable (yt-dlp + Whisper + ffmpeg cleanup:
 high-pass, `afftdn` denoise, loudness-normalize, resample to 24 kHz mono):
 

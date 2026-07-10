@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { api } from "../api";
-import type { PersonaPack, Settings, TtsState } from "../types";
+import type { BatteryThresholdState, PersonaPack, Settings, TtsState } from "../types";
 
 function Field({ label, children }: { label: string; children: React.ReactNode }) {
   return (
@@ -39,6 +39,7 @@ export default function ConfigPanel({
   tts,
   personas,
   personalities,
+  batteryThreshold,
   onSave,
   onRefresh,
 }: {
@@ -46,6 +47,7 @@ export default function ConfigPanel({
   tts: TtsState | null;
   personas: PersonaPack[];
   personalities: string[];
+  batteryThreshold: BatteryThresholdState | null;
   onSave: (changes: Partial<Settings>) => void;
   onRefresh: () => void | Promise<void>;
 }) {
@@ -284,6 +286,11 @@ export default function ConfigPanel({
           <input type="range" min={0} max={60} step={5} defaultValue={settings.autodock_pct}
             onChange={(e) => onSave({ autodock_pct: parseInt(e.target.value, 10) })} className="w-full accent-accent" />
         </Field>
+        <div className={`text-xs ${batteryThreshold?.status === "synced" ? "text-accent" : "text-gold"}`}>
+          Firmware threshold: {batteryThreshold?.firmware == null ? "unknown" : `${batteryThreshold.firmware}%`}
+          {" · "}{batteryThreshold?.status ?? "unknown"}
+          {batteryThreshold?.error ? ` (${batteryThreshold.error})` : ""}
+        </div>
         <Field label={`Resume roaming at battery — ${settings.resume_pct === 0 ? "stay docked" : settings.resume_pct + "%"}`}>
           <input type="range" min={0} max={100} step={5} defaultValue={settings.resume_pct}
             onChange={(e) => onSave({ resume_pct: parseInt(e.target.value, 10) })} className="w-full accent-accent" />
