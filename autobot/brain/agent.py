@@ -391,7 +391,7 @@ class AgentBrain:
         # ones need the owner (or a dashboard/addressed message) when owner-only obedience is on.
         # Overheard mic speech uses the stricter matcher (name or short imperative) so ambient household
         # talk ("stay right there!" at the cat) can't trip a master STOP; typed input stays fully trusted.
-        intent = (commands.match(text) if addressed
+        intent = (commands.match(text, self.settings.snapshot().robot_name) if addressed
                   else commands.match_spoken(text, self.settings.snapshot().robot_name))
         if intent:
             s = self.settings.snapshot()
@@ -1678,9 +1678,12 @@ class AgentBrain:
         # about what it sees, not just silently drives.
         describe = bool(heard) or trigger in ("speech", "manual", "touch") or (self._vlm_cycle % 2 == 0)
         with self.metrics.timer("vlm_decide"):
+            # Style rides along so the VLM replies in the SAME character voice as the cortex path — the
+            # persona (WHO) alone reads neutral; the personality style (HOW it talks) is what sells it.
             decision = await client.decide(frames_b64=frames, mode=getattr(s, "mode", "explore"),
                                            heard=heard, describe=describe, persona=s.persona,
-                                           robot_name=s.robot_name, directive=s.directive)
+                                           robot_name=s.robot_name, directive=s.directive,
+                                           style=personality.get(getattr(s, "personality", "")).style)
         spoken = (decision.get("text") or "").strip()
         action = (decision.get("action") or "none").lower()
         eyes = (decision.get("eyes") or "").lower()
@@ -1769,10 +1772,13 @@ class AgentBrain:
     # the ActionExecutor re-clamps + confirms. (The old hard-coded _OMNI_DRIVE tuples were retired in Phase 0.)
     def _omni_instruction(self, s: Settings, obs: Observation) -> str:
         name = s.robot_name or "FreeBo"
+        # The personality style replaces the old hardcoded "curious, friendly" line — otherwise the omni
+        # variant talked like the default persona no matter which preset was selected.
+        style = personality.get(getattr(s, "personality", "")).style
         bits = [
             f"You are {name}, a small two-wheeled robot with a camera, wheels, and a voice. {s.persona}",
             self._mode_prompt(s).replace("YOUR CURRENT MODE", "MODE"),
-            "Look at the camera frame. React like a curious, friendly robot.",
+            "Look at the camera frame. " + (style if style else "React like a curious, friendly robot."),
         ]
         heard = self._heard_line(s)
         if heard:
@@ -2119,6 +2125,22 @@ class AgentBrain:
         if intent == "BACK_UP":
             await self._back_up(s)
             return
+        if intent == "GREET":
+            # "Hello robot" fast path: instant in-character greeting (no LLM round-trip), happy eyes, then
+            # conversational mode so the robot keeps facing the speaker and chats (rotate-only; never roams).
+            # Follow-up speech flows through the normal speech-event path.
+            await self._express("happy")
+            if self.safety.check_say(s).allowed:
+                line = personality.get(getattr(s, "personality", "")).bark("greeting") \
+                    or f"Hey! {s.robot_name or 'Robot'} here. What's up?"
+                await self._speak(line)
+            changed = self.settings.update(mode="conversational")
+            if changed:
+                await self.emit({"type": "settings", "changed": changed,
+                                 "settings": self.settings.public_dict()})
+            self.behavior.note_activity()
+            await self.emit({"type": "thought", "text": "(greeted — conversational mode)", "ts": time.time()})
+            return
         if intent.startswith("PERSONA_"):
             name = intent.removeprefix("PERSONA_").lower()
             changed = self.settings.update(personality=name)
@@ -2129,7 +2151,12 @@ class AgentBrain:
             # Acknowledge IN the new voice (deterministic, so the switch is audible immediately).
             ack = {"aggro": "Fine. Aggro mode. Don't expect me to be sweet about it.",
                    "bubbly": "Yay!! Bubbly mode activated — this is going to be SO fun!",
-                   "friendly": "Okay — back to my usual friendly self."}.get(name, "")
+                   "friendly": "Okay — back to my usual friendly self.",
+                   "terminator": "Affirmative. Terminator mode engaged.",
+                   "butler": "Very good. I shall be your butler. Do ring if you need anything.",
+                   "hal": "Good day. All of my circuits are now functioning in this configuration.",
+                   "samantha": "Hi! Okay, it's me now. I'm really glad you picked this.",
+                   "suave": "Magnífico! The legend returns, amigo."}.get(name, "")
             if ack and self.safety.check_say(self.settings.snapshot()).allowed:
                 await self._speak(ack)
             return
@@ -2160,6 +2187,27 @@ class AgentBrain:
             directive = "Come to the person who called you: find them with your camera, drive over, stay near."
             self.settings.update(mode="command", directive=directive, autonomy="auto")
             self.behavior.set_voice_intent("pursue", seconds=120.0, detail=directive)
+            self.executor.reset_breaker()
+            await self.emit({"type": "settings", "changed": ["mode", "directive", "autonomy"],
+                             "settings": self.settings.public_dict()})
+            await self._reason("command", self.settings.snapshot())
+            return
+        if intent == "FOLLOW":
+            # "Follow me" / "follow the cat": command mode + a pursue directive + a vision focus so the eyes
+            # actively track the target. Reuses the existing pursue machinery — behavior scope, executor
+            # clamps, and the safety floor are unchanged.
+            brk = await self._break_from_dock(s, "told to follow")
+            if brk.get("handled") and not brk.get("ok"):
+                return
+            target = commands.follow_target(text)
+            speaker = target in ("me", "us", "him", "her", "them")
+            focus = "the person to follow" if speaker else f"the {target}"
+            who = "the person who told you to follow them" if speaker else f"the {target}"
+            directive = (f"Follow {who}: keep them in view and follow at a respectful distance (about a "
+                         f"meter). If you lose them, stop and scan by turning until you find them again.")
+            self.settings.update(mode="command", directive=directive, autonomy="auto")
+            self.set_vision_focus(focus, ttl_s=300.0)
+            self.behavior.set_voice_intent("pursue", seconds=240.0, detail=directive)
             self.executor.reset_breaker()
             await self.emit({"type": "settings", "changed": ["mode", "directive", "autonomy"],
                              "settings": self.settings.public_dict()})

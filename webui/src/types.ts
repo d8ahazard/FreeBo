@@ -69,6 +69,9 @@ export interface PersonaPack {
   persona: string;
   suggested_name: string;
   voice_installed: boolean;
+  // "clone:<id>" when a real XTTS reference clip exists for this pack (the actual actor's voice);
+  // "" = no clone yet, apply falls back to the Piper approximation.
+  clone_voice: string;
 }
 
 export interface PendingApproval {

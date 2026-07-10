@@ -98,12 +98,16 @@ PACKS: dict[str, PersonaPack] = {
 
 
 def catalog() -> list[dict]:
-    """Serializable pack list for the UI, with per-pack readiness (is the base voice on disk?)."""
+    """Serializable pack list for the UI, with per-pack readiness. Each pack may have a REAL cloned voice
+    (an XTTS reference clip in data/voices/clones/<pack id>/ — the actual actor's voice); when present the
+    UI applies engine=xtts + that clone instead of the Piper approximation (which stays as the fallback)."""
     installed = set(tts.list_voices())
+    clones = set(tts.clone_voices())
     out = []
     for p in PACKS.values():
         d = asdict(p)
         d["voice_installed"] = p.voice in installed
+        d["clone_voice"] = f"{tts.CLONE_PREFIX}{p.id}" if p.id in clones else ""
         out.append(d)
     return out
 

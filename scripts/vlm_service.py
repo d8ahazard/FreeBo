@@ -268,13 +268,13 @@ def clone_voice_names() -> list[str]:
         return []
 
 
-def _clone_ref(voice: str) -> str | None:
+def _clone_refs(voice: str) -> list[str]:
+    """ALL reference clips for a clone (ref.wav, ref2.wav, ...). XTTS accepts a list of speaker wavs and
+    multi-reference conditioning tracks the voice noticeably better than a single clip."""
     d = CLONES_DIR / voice
     if not d.is_dir():
-        return None
-    for p in sorted(d.glob("ref.*")):
-        return str(p)
-    return None
+        return []
+    return [str(p) for p in sorted(d.glob("ref*.*"))]
 
 
 def tts_clone(text: str, voice: str) -> bytes | None:
@@ -282,15 +282,15 @@ def tts_clone(text: str, voice: str) -> bytes | None:
     (autobot/brain/tts.py) runs its own ffmpeg conversion + FX, so no resampling here."""
     if not load_xtts():
         return None
-    ref = _clone_ref(voice)
-    if not ref or not (text or "").strip():
+    refs = _clone_refs(voice)
+    if not refs or not (text or "").strip():
         return None
     import io as _io
     import wave
 
     import numpy as np
     with _xtts_gen_lock:
-        pcm = _xtts.tts(text=text.strip(), speaker_wav=ref, language="en")
+        pcm = _xtts.tts(text=text.strip(), speaker_wav=refs, language="en")
     a = np.asarray(pcm, dtype=np.float32)
     a = np.clip(a, -1.0, 1.0)
     buf = _io.BytesIO()
@@ -367,18 +367,23 @@ def _turn():
 
 
 def decide(frames_b64, mode: str = "explore", heard: str = "", language: str = "en",
-           describe: bool = False, persona: str = "", robot_name: str = "FreeBo", directive: str = "") -> dict:
+           describe: bool = False, persona: str = "", robot_name: str = "FreeBo", directive: str = "",
+           style: str = "") -> dict:
     load_model()
     if not frames_b64:
         return {"ok": True, "text": "", "action": "none", "eyes": "curious", "blind": True}
     img = _img(frames_b64[-1])
-    persona = (persona or "a curious, friendly companion robot")[:200]
+    # 600, not 200: the persona-pack identities are 300-400 chars and were getting chopped mid-sentence.
+    persona = (persona or "a curious, friendly companion robot")[:600]
+    style = (style or "").strip()[:500]   # the personality preset's STYLE block (HOW the robot talks)
+    style_txt = f"\n{style}" if style else ""
     robot_name = robot_name or "FreeBo"
 
     # Heard speech: reply in-character (a real conversational answer that reasons about the scene if relevant).
     if heard:
-        reply = _gen(img, f"You are {robot_name}, {persona}. You can see the scene above. Someone said to you: "
-                          f"\"{heard}\". Reply in ONE short, natural, in-character spoken sentence.", 80)
+        reply = _gen(img, f"You are {robot_name}, {persona}.{style_txt}\nYou can see the scene above. "
+                          f"Someone said to you: \"{heard}\". Reply in ONE short, natural, in-character "
+                          f"spoken sentence.", 80)
         return {"ok": True, "text": reply.strip().strip('"'), "action": "none", "eyes": "happy", "spoke": True}
 
     directive_txt = _mode_directive(mode, directive, robot_name, persona)
@@ -408,8 +413,8 @@ def decide(frames_b64, mode: str = "explore", heard: str = "", language: str = "
                 "note": "", "raw": raw[:200], "fast": True}
 
     prompt = (
-        f"You are {robot_name}, {persona}. You are a small two-wheeled robot looking through your camera at "
-        f"the image above.\n{directive_txt}\n{NAV_GUIDANCE}\n\n"
+        f"You are {robot_name}, {persona}.{style_txt}\nYou are a small two-wheeled robot looking through "
+        f"your camera at the image above.\n{directive_txt}\n{NAV_GUIDANCE}\n\n"
         "Reason about the scene, then decide your single next move. Reply in EXACTLY this format, one item per "
         "line, nothing else:\n"
         "SEE: <one concrete sentence describing what is actually in front of you>\n"
@@ -501,18 +506,22 @@ def perceive(frames_b64, robot_name: str = "FreeBo", persona: str = "", focus: s
     return {"ok": True, "text": text, "clearance": clr}
 
 
-def observe(frames_b64, heard: str = "", robot_name: str = "FreeBo", persona: str = "") -> dict:
+def observe(frames_b64, heard: str = "", robot_name: str = "FreeBo", persona: str = "",
+            style: str = "") -> dict:
     """Standalone perception+reasoning test: observe the scene (and any heard sound), reason about it, and
     decide what to investigate. Free-form 'think out loud' output for human review."""
     load_model()
     if not frames_b64:
         return {"ok": False, "error": "no frame"}
     img = _img(frames_b64[-1])
-    persona = (persona or "a curious, friendly companion robot")[:200]
+    persona = (persona or "a curious, friendly companion robot")[:600]
+    style_txt = (style or "").strip()[:500]
+    style_txt = f"{style_txt}\n" if style_txt else ""
     sound = (f"You ALSO just heard this through your microphone: \"{heard}\".\n" if heard
              else "You don't hear anything notable right now.\n")
     prompt = (
-        f"You are {robot_name}, {persona} — a small wheeled robot seeing through your camera.\n{sound}"
+        f"You are {robot_name}, {persona} — a small wheeled robot seeing through your camera.\n"
+        f"{style_txt}{sound}"
         "Think out loud like a curious, intelligent being:\n"
         "1) OBSERVE: describe specifically what you actually see (objects, layout, people), and connect it "
         "to any sound you heard.\n"
@@ -554,7 +563,8 @@ def _build_app():
     async def vlm_observe(request: Request):
         body = await request.json()
         res = await asyncio.to_thread(observe, body.get("frames_b64") or [], body.get("heard", ""),
-                                      body.get("robot_name", "FreeBo"), body.get("persona", ""))
+                                      body.get("robot_name", "FreeBo"), body.get("persona", ""),
+                                      body.get("style", ""))
         return JSONResponse(res)
 
     async def vlm_perceive(request: Request):
@@ -574,7 +584,8 @@ def _build_app():
         res = await asyncio.to_thread(decide, body.get("frames_b64") or [], body.get("mode", "explore"),
                                       body.get("heard", ""), body.get("language", "en"),
                                       bool(body.get("describe", False)), body.get("persona", ""),
-                                      body.get("robot_name", "FreeBo"), body.get("directive", ""))
+                                      body.get("robot_name", "FreeBo"), body.get("directive", ""),
+                                      body.get("style", ""))
         return JSONResponse(res)
 
     return Starlette(routes=[

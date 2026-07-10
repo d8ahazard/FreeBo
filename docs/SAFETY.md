@@ -38,6 +38,11 @@ Any tool that moves the robot routes through `safety.check_drive` like everythin
 are ordinary reasoning that still hit the floor. Owner-authority gating applies to `drive`, `dock`,
 `go_to_place`, `save_place`, Home Assistant control, scheduling, and (per-server) MCP tools.
 
+The games skill (`play_game`: hide-and-seek etc.) introduces **no new motion path**: it only speaks, sets
+`command` mode with a directive, and sets a vision focus — any seeking motion is the ordinary pursue
+machinery through `ActionExecutor` and this same floor (scope, clamps, rate limit unchanged). Likewise the
+GREET voice fast-path is speech + eyes + a mode switch; FOLLOW reuses the existing pursue directive path.
+
 ## Emergency stop
 
 The UI has a always-visible STOP button. It:
@@ -87,9 +92,10 @@ it no longer wanders/backs into things every tick. Manual control bypasses scope
 
 By design the AI cannot change user-only settings. The exception is **spoken owner commands**: voice can
 switch mode, start/stop roaming (autonomy), dock, go dark (sleep), quiet talk, and switch the personality
-preset ("be aggro"/"be bubbly"/"be nice"). STOP / QUIET / SLEEP / SPEAK_UP / BACK_UP are always honored;
-mode/roam/home/come-here/personality are gated to the owner (via `identity`) when owner-only obedience is
-on. The mechanical floor is unchanged: `max_speed`, the deadman, estop, the talk toggle default, and the
+preset ("be aggro"/"be the terminator"/"be jarvis"/...). STOP / QUIET / SLEEP / SPEAK_UP / BACK_UP / GREET
+("hello robot" — speech + eyes + conversational mode only, no roaming) are always honored;
+mode/roam/home/come-here/follow/personality are gated to the owner (via `identity`) when owner-only
+obedience is on. The mechanical floor is unchanged: `max_speed`, the deadman, estop, the talk toggle default, and the
 scope clamp still bound everything the AI can do.
 
 **Charge breakout** (`agent._break_from_dock`): a user command may pull the robot off the charger, but only

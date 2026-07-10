@@ -58,14 +58,21 @@ export default function ConfigPanel({
     setBusyPack(p.id);
     setVoiceErr(null);
     try {
-      if (!p.voice_installed) {
-        const r = await api.downloadVoice(p.voice);
-        if (!r.ok) {
-          setVoiceErr(r.error || `voice download failed (HTTP ${r._status})`);
-          return;
+      if (p.clone_voice) {
+        // A REAL cloned voice exists (XTTS ref of the actual actor) — use it. The Piper base stays the
+        // automatic fallback when the eyes service is down, so grab it in the background if missing.
+        if (!p.voice_installed) void api.downloadVoice(p.voice);
+        onSave({ tts_engine: "xtts", voice: p.clone_voice, voice_fx: p.voice_fx, personality: p.personality, persona: p.persona });
+      } else {
+        if (!p.voice_installed) {
+          const r = await api.downloadVoice(p.voice);
+          if (!r.ok) {
+            setVoiceErr(r.error || `voice download failed (HTTP ${r._status})`);
+            return;
+          }
         }
+        onSave({ voice: p.voice, voice_fx: p.voice_fx, personality: p.personality, persona: p.persona, tts_engine: "piper" });
       }
-      onSave({ voice: p.voice, voice_fx: p.voice_fx, personality: p.personality, persona: p.persona, tts_engine: "piper" });
       await onRefresh();
     } finally {
       setBusyPack(null);
@@ -301,7 +308,8 @@ export default function ConfigPanel({
           </div>
           <div className="grid grid-cols-1 gap-2">
             {personas.map((p) => {
-              const active = settings.voice === p.voice && (settings.voice_fx ?? "none") === p.voice_fx
+              const packVoice = p.clone_voice || p.voice;
+              const active = settings.voice === packVoice && (settings.voice_fx ?? "none") === p.voice_fx
                 && settings.personality === p.personality;
               return (
                 <div key={p.id} className={`rounded-lg border p-3 flex items-center gap-3 ${active ? "border-accent bg-card2" : "border-line bg-card2"}`}>
@@ -312,7 +320,10 @@ export default function ConfigPanel({
                     </div>
                     <div className="text-xs text-mut">{p.blurb}</div>
                     <div className="text-[11px] text-mut mt-0.5">
-                      voice: {p.voice}{!p.voice_installed && " (will download, ~25 MB)"} · personality: {p.personality}
+                      {p.clone_voice
+                        ? <>voice: <span className="text-accent">real cloned voice</span> ({p.clone_voice})</>
+                        : <>voice: {p.voice}{!p.voice_installed && " (will download, ~25 MB)"}</>}
+                      {" · personality: "}{p.personality}
                       {p.suggested_name && ` · try naming it “${p.suggested_name}”`}
                     </div>
                   </div>

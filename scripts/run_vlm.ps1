@@ -14,6 +14,10 @@ $Py        = if ($env:VLM_PYTHON) { $env:VLM_PYTHON } else { "D:\vlm-venv\Script
 $Port      = if ($env:VLM_PORT)   { $env:VLM_PORT }   else { "8360" }
 $env:HF_HOME          = if ($env:HF_HOME)          { $env:HF_HOME }          else { "D:\models\hf-cache" }
 $env:TRITON_CACHE_DIR = if ($env:TRITON_CACHE_DIR) { $env:TRITON_CACHE_DIR } else { "D:\models\triton-cache" }
+# XTTS-v2 voice cloning (/tts/clone): keep the ~2 GB model off C:, and accept the Coqui CPML
+# (non-commercial) license non-interactively so the lazy load can't hang on a prompt.
+$env:TTS_HOME          = if ($env:TTS_HOME) { $env:TTS_HOME } else { "D:\models\tts-cache" }
+$env:COQUI_TOS_AGREED  = "1"
 
 $repo = Split-Path -Parent $PSScriptRoot
 

@@ -182,11 +182,184 @@ def test_personality_intents_match():
     assert commands.match("be quiet") == "QUIET"     # must NOT be swallowed by the persona intents
 
 
+def test_new_persona_intents_match():
+    from autobot.brain import commands
+    assert commands.match("be the terminator") == "PERSONA_TERMINATOR"
+    assert commands.match("talk like the terminator") == "PERSONA_TERMINATOR"
+    assert commands.match("be jarvis") == "PERSONA_BUTLER"
+    assert commands.match("be hal") == "PERSONA_HAL"
+    assert commands.match("be samantha") == "PERSONA_SAMANTHA"
+    assert commands.match("be banderas") == "PERSONA_SUAVE"
+
+
 async def test_apply_persona_command_switches_setting(tmp_path):
     brain, s, _link, events = _mk_brain(tmp_path)
     await brain._apply_command("PERSONA_AGGRO", "be aggro", s.snapshot())
     assert s.personality == "aggro"
     assert any(e.get("type") == "settings" for e in events)
+
+
+async def test_apply_terminator_persona_command(tmp_path):
+    brain, s, _link, _ev = _mk_brain(tmp_path)
+    await brain._apply_command("PERSONA_TERMINATOR", "be the terminator", s.snapshot())
+    assert s.personality == "terminator"
+
+
+def test_all_presets_carry_a_greeting_bark():
+    # The GREET fast path speaks personality.bark("greeting") with no LLM round-trip — every preset
+    # (including the persona-pack ones) must have one.
+    for name in personality.PRESETS:
+        assert personality.get(name).bark("greeting"), f"{name} missing a greeting bark"
+
+
+# ---------- GREET / FOLLOW fast paths ----------
+
+async def test_greet_barks_and_switches_to_conversational(tmp_path):
+    brain, s, _link, events = _mk_brain(tmp_path)
+    s.update(talk_enabled=True, personality="terminator")
+    spoken: list[str] = []
+
+    async def _speak(text):
+        spoken.append(text)
+
+    brain._speak = _speak                          # type: ignore[method-assign]
+    await brain._apply_command("GREET", "hello robot", s.snapshot())
+    assert s.mode == "conversational"
+    assert spoken and spoken[0] in personality.get("terminator").barks["greeting"]   # instant, in character
+
+
+async def test_greet_respects_talk_gate(tmp_path):
+    brain, s, _link, _ev = _mk_brain(tmp_path)      # talk_enabled=False in the helper
+    spoken: list[str] = []
+
+    async def _speak(text):
+        spoken.append(text)
+
+    brain._speak = _speak                          # type: ignore[method-assign]
+    await brain._apply_command("GREET", "hello robot", s.snapshot())
+    assert spoken == []                            # silent, but still turns conversational
+    assert s.mode == "conversational"
+
+
+async def test_follow_sets_command_mode_directive_and_focus(tmp_path):
+    brain, s, _link, _ev = _mk_brain(tmp_path)
+    brain.buffer.telemetry = {"battery": 80, "charge": 0}   # not docked
+    reasons: list[str] = []
+
+    async def _reason(trigger, snap):
+        reasons.append(trigger)
+        return {}
+
+    brain._reason = _reason                        # type: ignore[method-assign]
+    await brain._apply_command("FOLLOW", "follow the cat", s.snapshot())
+    assert s.mode == "command" and s.autonomy == "auto"
+    assert "the cat" in s.directive and "respectful distance" in s.directive
+    assert brain.vision_focus() == "the cat"       # eyes actively track the target
+    assert reasons == ["command"]                  # the cortex is nudged immediately
+
+
+async def test_follow_me_targets_the_speaker(tmp_path):
+    brain, s, _link, _ev = _mk_brain(tmp_path)
+    brain.buffer.telemetry = {"battery": 80, "charge": 0}
+
+    async def _reason(trigger, snap):
+        return {}
+
+    brain._reason = _reason                        # type: ignore[method-assign]
+    await brain._apply_command("FOLLOW", "follow me", s.snapshot())
+    assert "person" in s.directive.lower()
+    assert brain.vision_focus() == "the person to follow"
+
+
+# ---------- personality style reaches EVERY brain path ----------
+
+async def test_vlm_decide_payload_carries_style_and_full_persona(monkeypatch):
+    """The VLM path answers out of character unless the personality STYLE block rides along, and pack
+    personas are 300-400 chars — the client must send them whole (the service caps at 600, not 200)."""
+    from autobot.brain import vlm_client
+
+    captured: dict = {}
+
+    class _Resp:
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {"ok": True, "action": "none", "eyes": "curious", "text": ""}
+
+    class _Client:
+        def __init__(self, *a, **k):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def post(self, url, json=None):
+            captured["url"], captured["json"] = url, json
+            return _Resp()
+
+    monkeypatch.setattr(vlm_client.httpx, "AsyncClient", _Client)
+    style = personality.get("terminator").style
+    persona = "p" * 400                              # pack-persona length; must NOT be trimmed client-side
+    res = await vlm_client.VlmClient(base_url="http://test").decide(
+        frames_b64=[], persona=persona, style=style)
+    assert res["ok"] is True
+    assert captured["url"].endswith("/vlm/decide")
+    assert captured["json"]["style"] == style
+    assert captured["json"]["persona"] == persona
+
+
+async def test_reason_vlm_passes_personality_style(tmp_path, monkeypatch):
+    from autobot.brain import agent as agent_mod
+    from autobot.brain.perception import Observation
+
+    brain, s, _link, _ev = _mk_brain(tmp_path)
+    s.update(personality="terminator")
+    captured: dict = {}
+
+    class _FakeVlm:
+        def __init__(self, *a, **k):
+            pass
+
+        async def decide(self, **kw):
+            captured.update(kw)
+            return {"ok": True, "action": "none", "eyes": "", "text": ""}
+
+    monkeypatch.setattr(agent_mod, "VlmClient", _FakeVlm)
+    await brain._reason_vlm("tick", s.snapshot(), Observation(), resting=False)
+    assert captured["style"] == personality.get("terminator").style
+
+
+def test_omni_instruction_carries_style_block(tmp_path):
+    from autobot.brain.perception import Observation
+
+    brain, s, _link, _ev = _mk_brain(tmp_path)
+    obs = Observation()
+    friendly = brain._omni_instruction(s.snapshot(), obs)
+    assert "React like a curious, friendly robot." in friendly   # no style delta -> old default line
+    s.update(personality="terminator")
+    styled = brain._omni_instruction(s.snapshot(), obs)
+    assert "STYLE:" in styled and "Terminator" in styled
+    assert "React like a curious, friendly robot." not in styled
+
+
+def test_make_clone_ref_window_parsing():
+    import importlib.util
+    import pathlib
+
+    path = pathlib.Path(__file__).resolve().parents[1] / "scripts" / "make_clone_ref.py"
+    spec = importlib.util.spec_from_file_location("make_clone_ref_under_test", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    assert mod._parse_window("12.5-24") == (12.5, 24.0)
+    assert mod._parse_window("0-8.25") == (0.0, 8.25)
+    import pytest
+    for bad in ("24-12", "12", "a-b", "5-5"):
+        with pytest.raises(SystemExit):
+            mod._parse_window(bad)
 
 
 # ---------- voice fx ----------
@@ -198,9 +371,10 @@ def test_fx_chain_selection():
     assert "aecho" in tts._fx_chain("terminator")
     assert tts._fx_chain("TERMINATOR") == tts._fx_chain("terminator")   # case-insensitive
     assert tts._fx_chain("bogus") == ""                                  # unknown -> passthrough
+    from autobot.config import VOICE_FX_NAMES
     for name, chain in tts.FX_FILTERS.items():
-        assert name in ("none", "terminator", "chipmunk", "demon")
-        if name != "none":
+        assert name in VOICE_FX_NAMES              # every chain is selectable from config (and vice versa
+        if name != "none":                         # — see test_fx_names_match_config below)
             assert chain.startswith("aresample=22050")   # input-rate independent pitch trick
 
 

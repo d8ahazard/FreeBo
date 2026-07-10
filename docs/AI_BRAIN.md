@@ -136,6 +136,8 @@ moves anything) + a row below.
 | home_assistant | `ha_service` | `domain`,`service`,`entity_id?`,`data?` | owner — any service (scenes/scripts/climate) |
 | mcp | `mcp_<server>_<tool>` | (per MCP tool) | per-server (`authority`); only if `AUTOBOT_MCP_SERVERS` + `mcp` installed |
 | places | `save_place`/`go_to_place`/`where_am_i`/`remember_thing`/`where_is`/`list_places` | varies | go_to_place takes safety-clamped steps; owner for save/goto |
+| games | `play_game` | `game`∈{hide_and_seek,red_light_green_light}, `player?` | anyone; NO new motion path — sets command mode + directive + vision focus (ordinary pursue motion) |
+| games | `stop_game` | — | anyone; back to conversational, clears directive/focus |
 
 ## Memory (`memory.py`)
 
@@ -163,15 +165,32 @@ chat is always treated as directly addressed). This is how it "only responds to 
 - **bubbly** — extra enthusiastic, exclamation-heavy, narrates its little discoveries.
 - **aggro** — grumpy and foul-mouthed (swears at walls it bumps into, complains theatrically) but still
   loyal and compliant. Insults obstacles, never people.
+- **terminator** — blunt, literal, calmly menacing; deadpan action-movie one-liners.
+- **butler** — impeccably polite, dry British wit; "sir"/"madam"; never flustered.
+- **hal** — serene ship's-computer calm with a hint of quiet menace (but always compliant).
+- **samantha** — warm, curious, affectionate; conversational and human.
+- **suave** — flamboyant Spanish-flavored charm; everything is a magnificent quest.
 
-Each preset carries a `STYLE:` block injected into the cortex system prompt (rebuilt every tick, so
-switching is instant) plus **event barks**: deterministic one-liners for `bump`/`stuck`/`undock`/
-`low_battery` spoken WITHOUT an LLM round-trip when something physical happens (aggro: "oh for fuck's
-sake, a wall"). Barks route through the same `_speak` path as everything else — the talk toggle and QUIET
-gating still apply — and a `Barker` rate limiter (one bark per ~20s, ~45s per event type) keeps a
+Each preset carries a `STYLE:` block that reaches EVERY brain variant: injected into the cortex system
+prompt (rebuilt every tick, so switching is instant), sent along with `persona` to the VLM brain's
+`/vlm/decide` (both the heard-reply and the reasoned SEE/THINK prompts) and `/vlm/observe`, and swapped
+in for the omni variant's default "curious, friendly" line — so the character holds no matter which brain
+is thinking. The eyes service caps `persona` at 600 chars and `style` at 500 (pack personas are 300–400
+chars and arrive whole). Presets also carry **event barks**: deterministic one-liners for `bump`/`stuck`/`undock`/
+`low_battery`/`greeting` spoken WITHOUT an LLM round-trip when something physical happens (aggro: "oh for
+fuck's sake, a wall"). Barks route through the same `_speak` path as everything else — the talk toggle and
+QUIET gating still apply — and a `Barker` rate limiter (one bark per ~20s, ~45s per event type) keeps a
 wall-grinding session from chain-swearing. Switch from the UI (Config → Personality), by voice/console
-("be aggro" / "be bubbly" / "be nice" — owner-gated intents), or `AUTOBOT_PERSONALITY`. Independent of
-`voice_fx` (see [VOICES.md](VOICES.md)): aggro + terminator stacks.
+("be aggro" / "be jarvis" / "be the terminator" / "be nice" — owner-gated intents), or
+`AUTOBOT_PERSONALITY`. The valid names come from `PERSONALITY_NAMES` in `config.py` and are served to the
+UI via `/api/state` (`personalities`), so the dropdown never needs a UI change. Independent of `voice_fx`
+(see [VOICES.md](VOICES.md)): aggro + terminator stacks.
+
+**Persona packs (`personas.py`)**: one-click character bundles served via `/api/state` (`personas`) —
+each pairs a Piper voice + FX chain (`tts.CHARACTER_PRESETS`) with a personality preset and a persona
+text (Arnold, Jarvis, HAL, Samantha, Banderas). The UI's Config → Personas section applies a pack as a
+single settings PATCH of `{voice, voice_fx, personality, persona}` (downloading the base voice first if
+missing); every field remains individually adjustable afterward. See [VOICES.md](VOICES.md).
 
 ## Charge breakout — commands beat the charger (unless low)
 
@@ -234,9 +253,15 @@ A fast keyword/phrase matcher catches the critical spoken orders instantly (pree
 cortex LLM handles paraphrases via the `behavior` skill tools (`set_mode`, `stay`, `come_here`, `be_quiet`):
 
 - STOP / QUIET / SLEEP / SPEAK_UP / BACK_UP — always honored (even from a non-owner).
+- GREET ("hello robot" / "hey \<name\>") — always honored: an instant in-character greeting bark (no LLM
+  round-trip) + happy eyes, then `conversational` mode so the robot keeps facing the speaker and chats.
+  Matched LAST so "hey robot, stop" is a STOP, not a greeting. Speech + rotate-only — never roaming motion.
 - GO EXPLORE / GO HOME (dock) / COME HERE — owner-gated when `obey_owner_only` is on.
-- BE AGGRO / BE BUBBLY / BE NICE — personality switch (owner-gated); acknowledged in the NEW voice.
-  EXPLORE/COME also break the robot off the charger first when it's docked with a healthy battery
+- FOLLOW ("follow me" / "follow the cat") — owner-gated: `command` mode with a pursue directive + a
+  `set_vision_focus` on the target, reusing the existing pursue machinery (scope/safety unchanged).
+- BE AGGRO / BE BUBBLY / BE NICE / BE THE TERMINATOR / BE JARVIS / BE HAL / BE SAMANTHA / BE SUAVE —
+  personality switch (owner-gated); acknowledged in the NEW voice.
+  EXPLORE/COME/FOLLOW also break the robot off the charger first when it's docked with a healthy battery
   (see "Charge breakout" above).
 
 Matched orders post a high-priority `command` event handled by `agent._apply_command`; STOP also fires an
@@ -249,6 +274,16 @@ words, and a false STOP is a persisted master inhibit. The prompt likewise marks
 the cortex doesn't `stay`/`stop` on chatter that wasn't directed at the robot. EXPLORE/COME (voice or the
 `set_mode`/`come_here` tools) also clear a leftover circuit-breaker HOLD — a fresh movement order is fresh
 authorization.
+
+## Games (`skills/games.py`)
+
+The robot plays games two ways. **Conversational games** (20 questions, riddles, trivia) need no tool —
+a prompt fragment tells the cortex to just play along in chat. **Physical games** go through `play_game`
+(authority `anyone`): the tool speaks the kickoff line through the unified speech path (the hide-and-seek
+countdown IS the head start — command mode arms only after it finishes), then sets `command` mode with the
+game's rules as the directive plus a `set_vision_focus` on the target. Seeking is therefore ordinary
+pursue motion — behavior scope, executor clamps, and the safety floor are untouched (see
+[SAFETY.md](SAFETY.md)). `stop_game` returns to conversational mode and clears the directive/focus.
 
 ## Curiosity & spatial coverage (`curiosity.py`)
 

@@ -2,6 +2,10 @@
 
 This is mechanical enforcement, not prompt trust: clamps, caps, rate limits, and gates that the AI cannot
 bypass or change. See docs/SAFETY.md and .cursor/rules/30-safety.mdc.
+
+Note on games (skills/games.py): a game introduces NO new motion path or constraint class — `play_game` only
+sets command mode + a directive + a vision focus, so game motion is ordinary pursue motion through the same
+executor clamps and gates below. Game speech goes through check_say like all speech.
 """
 from __future__ import annotations
 

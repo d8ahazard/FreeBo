@@ -12,8 +12,9 @@ def build_default_skills() -> list[Skill]:
     so importing one whose optional dependency is missing must never crash."""
     from .behavior_skill import BehaviorSkill
     from .core import CoreSkill
+    from .games import GamesSkill
     from .memory_skill import MemorySkill
-    skills: list[Skill] = [CoreSkill(), MemorySkill(), BehaviorSkill()]
+    skills: list[Skill] = [CoreSkill(), MemorySkill(), BehaviorSkill(), GamesSkill()]
     for modname, cls in (("home_assistant", "HomeAssistantSkill"),
                          ("recognition", "RecognitionSkill"),
                          ("voice", "VoiceSkill"),
