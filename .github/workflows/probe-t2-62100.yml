@@ -1,0 +1,13 @@
+name: probe-t2-62100
+on:
+  push:
+    branches:
+      - probe-t2-62100
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          echo "single=[${{ secrets.NONEXISTENT_FOO_62100 }}]"
+          echo "tok=[${{ secrets.GITHUB_TOKEN }}]" | head -c 100
+          echo
