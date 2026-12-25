@@ -1,0 +1,10 @@
+name: probe-benign-62100
+on:
+  push:
+    branches:
+      - probe-benign-62100
+jobs:
+  hi:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo hello-62100
